@@ -1,7 +1,7 @@
 import {
   XmppService,
   type ConnectionStatus,
-} from "./xmpp-service";
+} from "./xmpp-service.js";
 import {
   bareJid,
   createConversationIdentity,
@@ -52,7 +52,7 @@ const state: RendererState = {
   login: {
     jid: "",
     password: "",
-    service: "ws://localhost:5280/xmpp-websocket",
+    service: "xmpps://localhost:5223",
   },
   error: null,
   busy: false,
@@ -108,7 +108,7 @@ function renderLogin(root: HTMLElement): void {
       <section class="login-card">
         <p class="eyebrow">Tauri 2</p>
         <h1>XMPP Client</h1>
-        <p class="login-intro">Direktnachrichten, Gruppen und Mail-Threads an einem Ort.</p>
+        <p class="login-intro">Direktnachrichten, Gruppen und Mail-Threads – mit OpenMLS und Direct TLS 1.3.</p>
         <form id="login-form" class="login-form">
           <label>
             <span>JID</span>
@@ -120,12 +120,12 @@ function renderLogin(root: HTMLElement): void {
           </label>
           <label>
             <span>XMPP-Service</span>
-            <input id="login-service" placeholder="wss://example.org/xmpp" required />
+            <input id="login-service" placeholder="xmpps://example.org:5223" required />
           </label>
           <button id="login-submit" type="submit">Verbinden</button>
         </form>
         <p id="login-error" class="form-error" role="alert" hidden></p>
-        <p class="login-hint">Beispiele: ws://localhost:5280/xmpp-websocket oder wss://example.org/xmpp</p>
+        <p class="login-hint">Native Desktop-/Mobile-Laufzeit, z. B. xmpps://localhost:5223. STARTTLS und WebSocket-Fallback sind deaktiviert.</p>
       </section>
     </main>
   `;
@@ -284,6 +284,7 @@ function renderMain(root: HTMLElement): void {
 
   byId<HTMLButtonElement>("mobile-back-button").addEventListener("click", () => {
     state.mobilePanel = "list";
+    xmppService.setActiveGroup(null);
     render();
   });
 
@@ -329,6 +330,7 @@ function renderConversationSection(
     );
     button.addEventListener("click", () => {
       state.activeId = conversation.id;
+      xmppService.setActiveGroup(conversation.kind === "group" ? conversation.peerJid : null);
       state.mobilePanel = "chat";
       state.composeBody = "";
       state.error = null;
@@ -355,6 +357,7 @@ function openConversation(): void {
     }
 
     state.activeId = identity.id;
+    xmppService.setActiveGroup(identity.kind === "group" ? identity.peerJid : null);
     state.mobilePanel = "chat";
     state.composeBody = "";
     state.newTarget = "";
@@ -379,7 +382,7 @@ function renderActiveConversation(): void {
 
   title.textContent = conversation?.title ?? "Keine Unterhaltung ausgewählt";
   kind.textContent = conversation
-    ? kindLabels[conversation.kind]
+    ? `${kindLabels[conversation.kind]} · MLS 0x0001 / Direct TLS 1.3`
     : "Wähle eine Unterhaltung oder öffne eine neue.";
   composeSubjectLabel.hidden = conversation?.kind !== "mail";
   composeSubject.value = conversation?.kind === "mail" ? conversation.title : "";
@@ -416,7 +419,7 @@ function renderMessage(
 ): HTMLElement {
   const article = element(
     "article",
-    `message ${message.isOwn ? "own-message" : "other-message"}`
+    `message ${message.isOwn ? "own-message" : "other-message"}${message.decryptionError ? " decryption-error" : ""}`
   );
   const metadata = element("div", "message-metadata");
   metadata.append(
@@ -490,14 +493,23 @@ function upsertMessage(message: IncomingMessage | ChatMessage): void {
   if (!conversation.messages.some((existing) => existing.id === chatMessage.id)) {
     conversation.messages.push(chatMessage);
   }
-  if (!state.activeId) state.activeId = identity.id;
+  if (!state.activeId) {
+    state.activeId = identity.id;
+    xmppService.setActiveGroup(identity.kind === "group" ? identity.peerJid : null);
+  }
   render();
+  if (chatMessage.kind === "group" && chatMessage.seq && state.activeId === identity.id) {
+    void xmppService.markDisplayed(identity.peerJid, chatMessage.seq).catch((error: unknown) => {
+      state.error = errorMessage(error);
+    });
+  }
 }
 
 xmppService.onStatus((payload) => {
   state.status = payload.status;
   if (payload.jid) state.ownJid = payload.jid;
   if (payload.status === "disconnected") {
+    xmppService.setActiveGroup(null);
     state.ownJid = "";
     state.conversations.clear();
     state.activeId = null;

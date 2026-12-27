@@ -8,6 +8,9 @@ export interface IncomingMessage {
   body: string;
   subject?: string;
   timestamp: string;
+  kind?: ConversationKind;
+  seq?: number;
+  decryptionError?: boolean;
 }
 
 export interface ChatMessage extends IncomingMessage {
@@ -28,13 +31,8 @@ export interface ConversationIdentity {
   peerJid: string;
 }
 
-export interface MessageStanzaLike {
-  attrs: Record<string, string | undefined>;
-  getChildText(name: string): string | undefined;
-}
-
 export function bareJid(jid: string): string {
-  return jid.split("/")[0] ?? "";
+  return (jid.trim().split("/")[0] ?? "").toLowerCase();
 }
 
 export function normalizeSubject(subject: string): string {
@@ -42,8 +40,9 @@ export function normalizeSubject(subject: string): string {
 }
 
 export function isMailMessage(
-  message: Pick<IncomingMessage, "type" | "subject">
+  message: Pick<IncomingMessage, "type" | "subject"> & Partial<Pick<IncomingMessage, "kind">>
 ): boolean {
+  if (message.kind === "group") return false;
   const type = message.type.toLowerCase();
   return (
     (type === "normal" || type === "mail") &&
@@ -52,10 +51,11 @@ export function isMailMessage(
 }
 
 export function classifyMessage(
-  message: Pick<IncomingMessage, "type" | "subject">
+  message: Pick<IncomingMessage, "type" | "subject"> & Partial<Pick<IncomingMessage, "kind">>
 ): ConversationKind {
-  if (isMailMessage(message)) return "mail";
+  if (message.kind) return message.kind;
   if (message.type.toLowerCase() === "groupchat") return "group";
+  if (isMailMessage(message)) return "mail";
   return "direct";
 }
 
@@ -103,39 +103,9 @@ export function getConversationIdentity(
   message: IncomingMessage,
   ownJid: string
 ): ConversationIdentity {
-  const kind = classifyMessage(message);
+  const kind = message.kind ?? classifyMessage(message);
   const peerJid = isOwnMessage(message, ownJid) ? message.to : message.from;
   return createConversationIdentity(kind, peerJid, message.subject);
-}
-
-export function parseMessageStanza(
-  stanza: MessageStanzaLike,
-  fallbackId: string
-): IncomingMessage | null {
-  const type = stanza.attrs.type?.trim() || "normal";
-  if (type === "error") return null;
-
-  const body = stanza.getChildText("body") ?? "";
-  const rawSubject = stanza.getChildText("subject");
-  const subject = rawSubject === undefined
-    ? undefined
-    : normalizeSubject(rawSubject);
-
-  if (!body.trim() && !subject) return null;
-
-  const from = stanza.attrs.from?.trim() ?? "";
-  const to = stanza.attrs.to?.trim() ?? "";
-  if (!from && !to) return null;
-
-  return {
-    id: stanza.attrs.id?.trim() || fallbackId,
-    from,
-    to,
-    type,
-    body,
-    subject,
-    timestamp: new Date().toISOString(),
-  };
 }
 
 export function normalizeSendMessageInput(
@@ -174,10 +144,11 @@ export function createOutgoingMessage(
     id,
     from: ownJid,
     to: normalized.to,
-    type: normalized.kind === "group" ? "groupchat" : "normal",
+    type: normalized.kind === "group" ? "groupchat" : normalized.kind === "direct" ? "chat" : "normal",
     body: normalized.body,
     subject: normalized.subject,
     timestamp,
+    kind: normalized.kind,
     isOwn: true,
   };
 }

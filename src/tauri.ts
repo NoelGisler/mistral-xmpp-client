@@ -1,0 +1,106 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export interface DirectTlsReadResult {
+  data: string;
+  closed: boolean;
+}
+
+export interface DeviceIdentity {
+  account: string;
+  device_id: string;
+  identity_public_key: string;
+  signature_public_key: string;
+  certificate: string;
+}
+
+export interface KeyPackageData {
+  message: string;
+  hash_ref: string;
+  last_resort: boolean;
+}
+
+export interface MemberData {
+  account: string;
+  device_id: string;
+  identity_key: string;
+  leaf_index: number;
+}
+
+export interface GroupData {
+  group_id: string;
+  epoch: number;
+  group_info: string;
+  members: MemberData[];
+}
+
+export interface CommitData {
+  commit: string;
+  welcome: string | null;
+  group_info: string | null;
+  epoch: number;
+}
+
+export interface ProcessedData {
+  kind: "application" | "proposal" | "commit-pending" | "own-commit-pending" | "commit";
+  plaintext: string | null;
+  epoch: number;
+  commit: CommitData | null;
+  sender_account: string;
+  sender_device: string;
+}
+
+export function isTauri(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export async function nativeInvoke<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
+  if (!isTauri()) {
+    throw new Error("Diese Verbindung benötigt die native Tauri-Laufzeit.");
+  }
+  return invoke<T>(command, args);
+}
+
+export const native = {
+  directTlsConnect: (host: string, port: number, serverName: string, caCertificatePem?: string) =>
+    nativeInvoke<number>("direct_tls_connect", {
+      host,
+      port,
+      serverName,
+      caCertificatePem: caCertificatePem ?? null,
+    }),
+  directTlsWrite: (id: number, data: string) =>
+    nativeInvoke<void>("direct_tls_write", { id, data }),
+  directTlsRead: (id: number, maxBytes = 65536) =>
+    nativeInvoke<DirectTlsReadResult>("direct_tls_read", { id, maxBytes }),
+  directTlsClose: (id: number) => nativeInvoke<void>("direct_tls_close", { id }),
+  mlsIdentity: (account: string) => nativeInvoke<DeviceIdentity | null>("mls_identity", { account }),
+  mlsInitialize: (account: string) => nativeInvoke<DeviceIdentity>("mls_initialize", { account }),
+  mlsKeyPackage: (account: string, lastResort = false) =>
+    nativeInvoke<KeyPackageData>("mls_generate_key_package", { account, lastResort }),
+  mlsCreateGroup: (account: string, conversationJid: string, groupId: string, extensions: string, directPeer: string | null) =>
+    nativeInvoke<GroupData>("mls_create_group", { account, conversationJid, groupId, extensions, directPeer }),
+  mlsJoinWelcome: (account: string, conversationJid: string, welcome: string, tree: string | null, directPeer: string | null) =>
+    nativeInvoke<GroupData>("mls_join_welcome", { account, conversationJid, welcome, tree, directPeer }),
+  mlsExternalCommit: (account: string, conversationJid: string, groupInfo: string, tree: string | null, directPeer: string | null) =>
+    nativeInvoke<[GroupData, CommitData]>("mls_external_commit", { account, conversationJid, groupInfo, tree, directPeer }),
+  mlsCommitPending: (account: string, conversationJid: string) =>
+    nativeInvoke<CommitData>("mls_commit_pending", { account, conversationJid }),
+  mlsCommitWithAdds: (account: string, conversationJid: string, keyPackages: string[]) =>
+    nativeInvoke<CommitData>("mls_commit_with_adds", { account, conversationJid, keyPackages }),
+  mlsAbortPendingCommit: (account: string, conversationJid: string) =>
+    nativeInvoke<void>("mls_abort_pending_commit", { account, conversationJid }),
+  mlsConfirmCommit: (account: string, conversationJid: string, expectedEpoch: number) =>
+    nativeInvoke<GroupData>("mls_confirm_commit", { account, conversationJid, expectedEpoch }),
+  mlsPendingTree: (account: string, conversationJid: string) =>
+    nativeInvoke<string | null>("mls_pending_tree", { account, conversationJid }),
+  mlsHasPendingProposals: (account: string, conversationJid: string) =>
+    nativeInvoke<boolean>("mls_has_pending_proposals", { account, conversationJid }),
+  mlsProcess: (account: string, conversationJid: string, encoded: string, stanzaId: string, senderDevice: string) =>
+    nativeInvoke<ProcessedData>("mls_process_message", { account, conversationJid, encoded, stanzaId, senderDevice }),
+  mlsProcessApplication: (account: string, conversationJid: string, encoded: string, stanzaId: string) =>
+    nativeInvoke<ProcessedData>("mls_process_application", { account, conversationJid, encoded, stanzaId }),
+  mlsEncrypt: (account: string, conversationJid: string, envelopeXml: string, stanzaId: string) =>
+    nativeInvoke<string>("mls_encrypt_application", { account, conversationJid, envelopeXml, stanzaId }),
+  mlsGroupState: (account: string, conversationJid: string) =>
+    nativeInvoke<GroupData>("mls_group_state", { account, conversationJid }),
+};

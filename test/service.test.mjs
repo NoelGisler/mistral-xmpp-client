@@ -8,13 +8,13 @@ test("Service validiert die JID vor einem Verbindungsversuch", async () => {
     service.connect({
       jid: "ungueltig",
       password: "test",
-      service: "wss://example.org/xmpp",
+      service: "xmpps://example.org:5223",
     }),
     /name@domain/
   );
 });
 
-test("Service akzeptiert nur WebSocket-URLs", async () => {
+test("Service akzeptiert nur Direct-TLS-URLs", async () => {
   const service = new XmppService();
   await assert.rejects(
     service.connect({
@@ -22,7 +22,7 @@ test("Service akzeptiert nur WebSocket-URLs", async () => {
       password: "test",
       service: "xmpp://localhost:5222",
     }),
-    /ws:\/\/ oder wss:\/\//
+    /xmpps:\/\/host/
   );
 });
 

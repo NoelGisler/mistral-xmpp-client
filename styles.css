@@ -607,6 +607,16 @@ button:hover:not(:disabled) {
   }
 }
 
+.message.decryption-error {
+  border-color: #b45309;
+  background: #451a03;
+}
+
+.message.decryption-error .message-body {
+  color: #fbbf24;
+  font-style: italic;
+}
+
 ::-webkit-scrollbar {
   width: 8px;
 }

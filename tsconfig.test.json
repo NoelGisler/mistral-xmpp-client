@@ -11,7 +11,9 @@
   },
   "include": [
     "src/messages.ts",
-    "src/stanzas.ts",
-    "src/xmpp-service.ts"
+    "src/xmpp-service.ts",
+    "src/protocols/**/*.ts",
+    "src/direct-tls-connection.ts",
+    "src/tauri.ts"
   ]
 }
