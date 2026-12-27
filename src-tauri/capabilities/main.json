@@ -1,10 +1,6 @@
 {
   "identifier": "main-capability",
-  "description": "Capability for the main window",
+  "description": "Minimal permissions for the shared desktop and mobile UI",
   "windows": ["main"],
-  "permissions": [
-    "core:default",
-    "core:event:default",
-    "store:default"
-  ]
+  "permissions": ["core:default"]
 }
