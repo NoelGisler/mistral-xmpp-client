@@ -13,6 +13,7 @@ tokio-rustls = "0.26"
 webpki-roots = "1"
 base64 = "0.22"
 hex = "0.4"
+hickory-resolver = "0.24"
 openmls = { version = "0.10.0", features = ["sqlite-provider"] }
 openmls_basic_credential = "0.7.0"
 openmls_rust_crypto = "0.7.0"

@@ -1,6 +1,6 @@
 import { client } from "@xmpp/client";
 import xml, { Element } from "@xmpp/xml";
-import { DirectTlsConnection } from "./direct-tls-connection.js";
+import { installDirectTlsTransport } from "./direct-tls-connection.js";
 import {
   bareJid,
   fullJid,
@@ -56,7 +56,7 @@ export type ConnectionStatus = "disconnected" | "connecting" | "connected";
 export interface ConnectOptions {
   jid: string;
   password: string;
-  service: string;
+  service?: string;
   resource?: string;
   caCertificatePem?: string;
   recoveryCode?: string;
@@ -168,12 +168,12 @@ export class XmppService {
       throw new Error("Die JID muss die Form name@domain haben.");
     }
     if (!options.password) throw new Error("Ein Passwort ist erforderlich.");
-    const serviceUrl = parseDirectTlsService(options.service);
+    const domain = account.slice(atIndex + 1);
+    const serviceUrl = await resolveDirectTlsService(options.service, domain);
     if (!isTauri()) {
       throw new Error("Direct TLS und OpenMLS benötigen die native Tauri-Laufzeit.");
     }
 
-    const domain = account.slice(atIndex + 1);
     const username = account.slice(0, atIndex);
     this.emitStatus({ status: "connecting" });
     const xmpp: XmppClient = client({
@@ -187,7 +187,10 @@ export class XmppService {
     this.xmpp = xmpp;
     this.account = account;
     this.mail = this.makeMailService();
-    xmpp.transports.splice(0, xmpp.transports.length, DirectTlsConnection);
+    installDirectTlsTransport(xmpp, {
+      domain,
+      caCertificatePem: options.caCertificatePem,
+    });
     installModernSendGuard(xmpp);
 
     xmpp.on("online", (address: any) => {
@@ -880,6 +883,21 @@ export class XmppService {
 
   private emitError(message: string): void {
     for (const listener of this.errorListeners) listener(message);
+  }
+}
+
+export async function resolveDirectTlsService(value: string | undefined, domain: string): Promise<URL> {
+  if (value?.trim()) return parseDirectTlsService(value);
+  const detected = await native.directTlsAutodetect(domain);
+  try {
+    const host = detected.host.trim();
+    if (!host || !Number.isInteger(detected.port) || detected.port < 1 || detected.port > 65535) {
+      throw new Error("Host und Port sind ungültig.");
+    }
+    const urlHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+    return parseDirectTlsService(new URL(`xmpps://${urlHost}:${detected.port}`).toString());
+  } catch (error) {
+    throw new Error(`Server-Autodetect lieferte ein ungültiges Ziel: ${errorMessage(error)}`);
   }
 }
 

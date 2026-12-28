@@ -65,7 +65,7 @@ const state: RendererState = {
   login: {
     jid: "",
     password: "",
-    service: "xmpps://localhost:5223",
+    service: "",
     recoveryCode: "",
     mailService: "",
   },
@@ -122,13 +122,13 @@ function renderLogin(root: HTMLElement): void {
         <form id="login-form" class="login-form">
           <label><span>JID</span><input id="login-jid" autocomplete="username" placeholder="name@example.org" required /></label>
           <label><span>Passwort</span><input id="login-password" type="password" autocomplete="current-password" required /></label>
-          <label><span>XMPP-Service</span><input id="login-service" placeholder="xmpps://example.org:5223" required /></label>
+          <label><span>XMPP-Service (leer = automatisch)</span><input id="login-service" placeholder="SRV-Autodetect oder xmpps://example.org:5223" /></label>
           <label><span>Recovery-Code (nur zur Mail-Wiederherstellung)</span><input id="login-recovery" autocomplete="off" placeholder="32 Base32-Zeichen" /></label>
           <label><span>Mail-Service (optional)</span><input id="login-mail-service" placeholder="mail.example.org" /></label>
           <button id="login-submit" type="submit">Verbinden</button>
         </form>
         <p id="login-error" class="form-error" role="alert" hidden></p>
-        <p class="login-hint">Native Desktop-/Mobile-Laufzeit. STARTTLS, WebSocket und Legacy-Login sind deaktiviert.</p>
+        <p class="login-hint">Ohne Service-Angabe wird <code>_xmpps-client._tcp.&lt;JID-Domain&gt;</code> per SRV gesucht, sonst die JID-Domain auf Port 5223 verwendet. STARTTLS, WebSocket und Legacy-Login sind deaktiviert.</p>
       </section>
     </main>
   `;
