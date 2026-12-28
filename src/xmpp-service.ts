@@ -64,7 +64,7 @@ import { MailService, type MailSetupChallenge } from "./mail-service.js";
 import { logError, logLine } from "./logger.js";
 import { encodeBase64, decodeBase64 as decodeBase64Bytes } from "./protocols/binary.js";
 
-export type ConnectionStatus = "disconnected" | "connecting" | "linking" | "degraded" | "connected";
+export type ConnectionStatus = "disconnected" | "connecting" | "linking" | "degraded" | "connected" | "identity-choice";
 
 export interface ConnectOptions {
   jid: string;
@@ -74,13 +74,17 @@ export interface ConnectOptions {
   caCertificatePem?: string;
   recoveryCode?: string;
   mailService?: string;
-  resetIdentity?: boolean;
-  resetConfirmation?: string;
 }
 
 export interface ConnectResult {
   jid: string;
-  status: "linking" | "degraded" | "connected";
+  status: "linking" | "degraded" | "connected" | "identity-choice";
+}
+
+export interface IdentityChoiceState {
+  kind: "local-conflict" | "no-local";
+  serverIdentityKey: string | null;
+  message: string;
 }
 
 export interface DeviceLinkState {
@@ -107,7 +111,8 @@ export interface ConnectionStatusPayload {
 
 type MlsInitialization =
   | { status: "ready"; replace: boolean }
-  | { status: "linking" };
+  | { status: "linking" }
+  | { status: "identity-choice" };
 
 type MlsDeviceList = {
   identityKey: string | null;
@@ -148,6 +153,7 @@ export class XmppService {
   private deviceLinkListeners = new Set<() => void>();
   private linkRequestListeners = new Set<() => void>();
   private deviceLink: DeviceLinkState | null = null;
+  private identityChoice: IdentityChoiceState | null = null;
   private linkIdentityKey: string | null = null;
   private linkCertificate: string | null = null;
   private linkRequests = new Map<string, DeviceLinkRequest>();
@@ -206,6 +212,10 @@ export class XmppService {
     return this.deviceLink ? { ...this.deviceLink } : null;
   }
 
+  get identityChoiceState(): IdentityChoiceState | null {
+    return this.identityChoice ? { ...this.identityChoice } : null;
+  }
+
   get deviceLinkRequests(): DeviceLinkRequest[] {
     return Array.from(this.linkRequests.values(), (request) => ({ ...request }));
   }
@@ -234,9 +244,6 @@ export class XmppService {
   }
 
   async connect(options: ConnectOptions): Promise<ConnectResult> {
-    if (options.resetIdentity && options.resetConfirmation !== "RESET") {
-      throw new Error("Zur Bestätigung bitte RESET eingeben.");
-    }
     if (this.xmpp) await this.disconnect();
     const account = bareJid(options.jid);
     const atIndex = account.indexOf("@");
@@ -317,13 +324,6 @@ export class XmppService {
       };
       this.connectionStage = "MLS-Gerät initialisieren";
       logLine(`Connect: ${this.connectionStage}`);
-      if (options.resetIdentity) {
-        this.connectionStage = "MLS-Identität zurücksetzen";
-        logLine(`Connect: ${this.connectionStage}`);
-        await this.resetMlsIdentity(xmpp);
-        this.connectionStage = "MLS-Gerät initialisieren";
-        logLine(`Connect: ${this.connectionStage}`);
-      }
       return this.completeMlsLogin(xmpp);
     } catch (error) {
       logError(`Connect: ${this.connectionStage} fehlgeschlagen`, error);
@@ -990,6 +990,12 @@ export class XmppService {
         this.emitStatus({ status: "linking", jid: this.ownJid });
         return { jid: this.ownJid, status: "linking" };
       }
+      if (initialization.status === "identity-choice") {
+        this.connectionStage = "MLS-Identitätskonflikt";
+        logLine("Connect: Identitätskonflikt erfordert Benutzerentscheidung");
+        this.emitStatus({ status: "identity-choice", jid: this.ownJid });
+        return { jid: this.ownJid, status: "identity-choice" };
+      }
       return await this.completeConnectedSession(xmpp, initialization.replace);
     } catch (error) {
       logError("Connect: MLS fehlgeschlagen; eingeschränkter Login", error);
@@ -1061,35 +1067,38 @@ export class XmppService {
           return this.initializeMlsDevice(xmpp);
         }
       }
-      if (localIdentity && deviceList.identityKey !== localIdentity.identity_public_key) {
-        const deleted = await native.mlsDeleteOrphanedIdentity(this.account, deviceList.identityKey);
-        if (deleted) return this.initializeMlsDevice(xmpp);
-      }
-      if (!localIdentity) {
-        this.prepareDeviceLinkPrompt(deviceList);
-        return { status: "linking" };
-      }
-      if (deviceList.identityKey !== localIdentity.identity_public_key) {
-        this.prepareDeviceLinkPrompt(deviceList, true);
-        return { status: "linking" };
-      }
-      const ownDevice = deviceList.devices.find((device) => device.id === localIdentity.device_id);
-      if (!ownDevice) {
-        throw new Error(
-          "Dieses MLS-Gerät ist auf dem Server nicht mehr registriert. Verknüpfe es erneut oder setze die Identität zurück.",
-        );
-      }
-      if (ownDevice.status === "dormant") return { status: "ready", replace: true };
-      if (ownDevice.status !== "active") {
-        throw new Error(`MLS-Gerät ist nicht aktiv (Status: ${ownDevice.status ?? "unbekannt"}).`);
-      }
-      return { status: "ready", replace: false };
     }
+
+    if (localIdentity) {
+      if (deviceList.identityKey === localIdentity.identity_public_key) {
+        const ownDevice = deviceList.devices.find((device) => device.id === localIdentity.device_id);
+        if (ownDevice?.status === "active") return { status: "ready", replace: false };
+        if (ownDevice?.status === "dormant") return { status: "ready", replace: true };
+      }
+      this.identityChoice = {
+        kind: "local-conflict",
+        serverIdentityKey: deviceList.identityKey,
+        message: deviceList.identityKey
+          ? "Auf dem Server ist eine andere MLS-Identität registriert. Die lokale Identität dieses Geräts wird vom Server nicht anerkannt."
+          : "Auf dem Server ist keine MLS-Identität registriert. Die lokale Identität dieses Geräts ist dort nicht bekannt.",
+      };
+      return { status: "identity-choice" };
+    }
+
+    if (deviceList.identityKey) {
+      this.identityChoice = {
+        kind: "no-local",
+        serverIdentityKey: deviceList.identityKey,
+        message: "Auf dem Server ist bereits eine MLS-Identität registriert. Dieses Gerät hat keine lokale Identität.",
+      };
+      return { status: "identity-choice" };
+    }
+
     if (deviceList.devices.length > 0) {
       throw new Error("MLS-Geräteliste ist ohne Identity-Key unvollständig.");
     }
 
-    const identity = localIdentity ?? await native.mlsInitialize(this.account);
+    const identity = await native.mlsInitialize(this.account);
     const registration = await this.iqRequest(xmpp, "set", buildRegister(identity));
     const registered = requireMlsChild(registration, "registered");
     if (registered.attrs.status !== "active") {
@@ -1098,21 +1107,6 @@ export class XmppService {
       );
     }
     return { status: "ready", replace: false };
-  }
-
-  private prepareDeviceLinkPrompt(deviceList: MlsDeviceList, requiresReset = false): void {
-    if (!deviceList.identityKey) throw new Error("MLS-Identity-Key fehlt.");
-    this.linkIdentityKey = deviceList.identityKey;
-    this.linkCertificate = null;
-    this.deviceLink = {
-      deviceId: "",
-      code: null,
-      certificateReady: false,
-      message: requiresReset
-        ? "Auf dem Server ist eine andere MLS-Identität registriert. Gib in den Einstellungen RESET ein, um ausschließlich die lokale Identität zu löschen und den Pairing-Code anzuzeigen. Server-Geräte werden dabei nicht gelöscht."
-        : "Auf dem Server ist bereits MLS registriert. Möchtest du den Code anzeigen und dieses Gerät damit pairen?",
-    };
-    this.emitDeviceLink();
   }
 
   private async beginDeviceLink(
@@ -1215,6 +1209,49 @@ export class XmppService {
       this.linkIdentityKey,
     );
     this.clearLinkState();
+    try {
+      return await this.completeConnectedSession(xmpp, false);
+    } catch (error) {
+      await this.disconnect();
+      throw error;
+    }
+  }
+
+  async choosePairWithServer(): Promise<void> {
+    const xmpp = this.requireConnection();
+    if (!this.identityChoice) throw new Error("Es liegt keine Identitätsentscheidung vor.");
+    const localIdentity = await native.mlsIdentity(this.account);
+    if (localIdentity) {
+      const deleted = await native.mlsDeleteIdentity(this.account);
+      if (!deleted) throw new Error("Die lokale MLS-Identität konnte nicht gelöscht werden.");
+      this.clearLinkState();
+    }
+    this.identityChoice = null;
+    this.connectionStage = "MLS-Gerät verknüpfen";
+    logLine(`Connect: ${this.connectionStage}`);
+    const response = await this.iqRequest(xmpp, "get", buildDevicesRequest());
+    await this.beginDeviceLink(xmpp, parseDeviceList(response));
+    this.emitStatus({ status: "linking", jid: this.ownJid });
+  }
+
+  async chooseReplaceServer(): Promise<ConnectResult> {
+    const xmpp = this.requireConnection();
+    if (!this.identityChoice) throw new Error("Es liegt keine Identitätsentscheidung vor.");
+    const localIdentity = await native.mlsIdentity(this.account);
+    this.identityChoice = null;
+    this.connectionStage = "MLS-Identität zurücksetzen";
+    logLine(`Connect: ${this.connectionStage}`);
+    if (localIdentity) {
+      const response = await this.iqRequest(xmpp, "set", buildResetIdentity(localIdentity));
+      const registered = requireMlsChild(response, "registered");
+      if (registered.attrs.status !== "active") {
+        throw new Error(
+          `Identitäts-Reset wurde nicht aktiviert (Status: ${registered.attrs.status ?? "unbekannt"}).`,
+        );
+      }
+    } else {
+      await this.resetMlsIdentity(xmpp);
+    }
     try {
       return await this.completeConnectedSession(xmpp, false);
     } catch (error) {
@@ -1435,6 +1472,7 @@ export class XmppService {
 
   private clearLinkState(): void {
     this.deviceLink = null;
+    this.identityChoice = null;
     this.linkIdentityKey = null;
     this.linkCertificate = null;
     this.linkRequests.clear();

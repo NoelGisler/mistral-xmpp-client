@@ -498,16 +498,6 @@ test("Fehlgeschlagener Reset bricht das Staging ab", async () => {
   }
 });
 
-test("Reset benötigt die ausdrückliche RESET-Bestätigung", async () => {
-  const service = new XmppService();
-  await assert.rejects(service.connect({
-    jid: account,
-    password: "test",
-    resetIdentity: true,
-    resetConfirmation: "nicht RESET",
-  }), /RESET/);
-});
-
 test("Ein serverseitig bestätigter staged Reset wird ohne Altidentität abgeschlossen", async () => {
   let identityReads = 0;
   nativeMock(async (command, args) => {

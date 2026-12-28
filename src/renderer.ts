@@ -147,6 +147,7 @@ function render(): void {
   root.replaceChildren();
   if (state.status === "connected" || state.status === "degraded") renderMain(root);
   else if (state.status === "linking") renderLinking(root);
+  else if (state.status === "identity-choice") renderIdentityChoice(root);
   else renderLogin(root);
   if (state.settingsOpen && (state.status === "connected" || state.status === "degraded" || state.status === "linking")) {
     renderSettings(root);
@@ -270,6 +271,75 @@ function renderLinking(root: HTMLElement): void {
     state.settingsOpen = true;
     render();
   });
+}
+
+function renderIdentityChoice(root: HTMLElement): void {
+  const choice = xmppService.identityChoiceState;
+  const isLocalConflict = choice?.kind === "local-conflict";
+  root.innerHTML = `
+    <main class="login-layout">
+      <section class="login-card">
+        <p class="eyebrow">MLS-Identität</p>
+        <h1>Identitätskonflikt</h1>
+        <p>Angemeldet als <strong id="choice-jid"></strong></p>
+        <p id="choice-message"></p>
+        <div class="button-row">
+          <button id="choice-pair" type="button">${isLocalConflict
+            ? "Lokale Daten löschen und mit Server-Identität pairen"
+            : "Mit bestehender Identität pairen"}</button>
+          <button id="choice-replace" class="danger-button" type="button">${isLocalConflict
+            ? "Server-Identität überschreiben und dieses Gerät registrieren"
+            : "Server-Identität ersetzen"}</button>
+          <button id="choice-degraded" class="secondary-button" type="button">Ohne Entschlüsselung fortfahren</button>
+          <button id="choice-disconnect" class="secondary-button" type="button">Trennen</button>
+        </div>
+        <p id="login-error" class="form-error" role="alert" hidden></p>
+      </section>
+    </main>
+  `;
+  byId<HTMLElement>("choice-jid").textContent = state.ownJid;
+  byId<HTMLElement>("choice-message").textContent = choice?.message ?? "Identitätskonflikt wird geladen…";
+  const error = byId<HTMLParagraphElement>("login-error");
+  error.hidden = !state.error;
+  error.textContent = state.error ?? "";
+  for (const id of ["choice-pair", "choice-replace", "choice-degraded", "choice-disconnect"]) {
+    byId<HTMLButtonElement>(id).disabled = state.busy;
+  }
+  byId<HTMLButtonElement>("choice-pair").addEventListener("click", () => { void choosePair(); });
+  byId<HTMLButtonElement>("choice-replace").addEventListener("click", () => { void chooseReplace(); });
+  byId<HTMLButtonElement>("choice-degraded").addEventListener("click", () => { void continueDegraded(); });
+  byId<HTMLButtonElement>("choice-disconnect").addEventListener("click", () => { void disconnect(); });
+}
+
+async function choosePair(): Promise<void> {
+  state.error = null;
+  state.busy = true;
+  render();
+  try {
+    await xmppService.choosePairWithServer();
+    state.status = "linking";
+  } catch (error) {
+    state.error = errorMessage(error);
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+async function chooseReplace(): Promise<void> {
+  state.error = null;
+  state.busy = true;
+  render();
+  try {
+    const result = await xmppService.chooseReplaceServer();
+    state.ownJid = result.jid;
+    state.status = result.status;
+  } catch (error) {
+    state.error = errorMessage(error);
+  } finally {
+    state.busy = false;
+    render();
+  }
 }
 
 async function retryDeviceLink(): Promise<void> {
