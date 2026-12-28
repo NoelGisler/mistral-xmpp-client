@@ -74,6 +74,7 @@ test("Versand ohne Verbindung und Disconnect-Status werden behandelt", async () 
 test("Ein neues MLS-Gerät wird nach der Geräteliste registriert", async () => {
   const order = [];
   nativeMock(async (command) => {
+    if (command === "logging_write") return;
     order.push(`native:${command}`);
     if (command === "mls_identity") return null;
     if (command === "mls_initialize") return identity;

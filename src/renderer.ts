@@ -13,6 +13,8 @@ import {
 } from "./messages.js";
 import { channelAddress, type SpaceListEntry } from "./protocols/groups.js";
 import { formatRecoveryCode } from "./protocols/recovery.js";
+import { getLogText, installErrorHooks, logError, logLine, onLog } from "./logger.js";
+import { isTauri, native, onNativeLog } from "./tauri.js";
 
 const xmppService = new XmppService();
 
@@ -107,6 +109,13 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function updateLogPanel(): void {
+  const panel = document.getElementById("log-panel");
+  if (!panel) return;
+  panel.textContent = getLogText();
+  panel.scrollTop = panel.scrollHeight;
+}
+
 function activeConversation(): Conversation | null {
   return state.activeId ? state.conversations.get(state.activeId) ?? null : null;
 }
@@ -137,6 +146,10 @@ function renderLogin(root: HTMLElement): void {
         <p id="login-error" class="form-error" role="alert" hidden></p>
         <p class="login-hint">Ohne Service-Angabe wird <code>_xmpps-client._tcp.&lt;JID-Domain&gt;</code> per SRV gesucht, sonst die JID-Domain auf Port 5223 verwendet. STARTTLS, WebSocket und Legacy-Login sind deaktiviert.</p>
         ${renderResetForm()}
+        <details class="log-panel" open>
+          <summary>Verbindungs-Logs</summary>
+          <pre id="log-panel"></pre>
+        </details>
       </section>
     </main>
   `;
@@ -169,6 +182,7 @@ function renderLogin(root: HTMLElement): void {
     void connect();
   });
   installResetForm();
+  updateLogPanel();
 }
 
 async function connect(reset = false): Promise<void> {
@@ -351,6 +365,10 @@ function renderMain(root: HTMLElement): void {
     </div>
     <section id="link-requests" class="link-requests" hidden></section>
     <p id="error-banner" class="error-banner" role="alert" hidden></p>
+    <details class="log-panel">
+      <summary>Logs</summary>
+      <pre id="log-panel"></pre>
+    </details>
   `;
   byId<HTMLDivElement>("own-jid").textContent = state.ownJid;
   const errorBanner = byId<HTMLParagraphElement>("error-banner");
@@ -372,6 +390,7 @@ function renderMain(root: HTMLElement): void {
   });
   renderActiveConversation();
   renderLinkRequests();
+  updateLogPanel();
 }
 
 function renderLinkRequests(): void {
@@ -875,4 +894,19 @@ function splitRecipients(value: string): string[] {
   return Array.from(new Set(value.split(/[\s,;]+/).map(bareJid).filter(Boolean)));
 }
 
+installErrorHooks();
+onLog(updateLogPanel);
+if (isTauri()) {
+  void onNativeLog((event) => {
+    if (event.target === "frontend") return;
+    const level = event.level === "ERROR" ? "ERROR"
+      : event.level === "WARN" ? "WARN"
+        : event.level === "DEBUG" ? "DEBUG" : "INFO";
+    logLine(`[rust ${event.target}] ${event.message}`, level, false);
+  }).catch((error: unknown) => logError("Native Log-Listener", error));
+  void native.loggingStatus()
+    .then((path) => logLine(`Logdatei: ${path}`))
+    .catch((error: unknown) => logError("Logging-Status", error));
+}
+logLine("App gestartet");
 render();

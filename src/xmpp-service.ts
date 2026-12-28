@@ -61,6 +61,7 @@ import {
 } from "./protocols/groups.js";
 import { isTauri, native } from "./tauri.js";
 import { MailService, type MailSetupChallenge } from "./mail-service.js";
+import { logError, logLine } from "./logger.js";
 
 export type ConnectionStatus = "disconnected" | "connecting" | "linking" | "connected";
 
@@ -145,6 +146,7 @@ export class XmppService {
   private linkCertificate: string | null = null;
   private linkRequests = new Map<string, DeviceLinkRequest>();
   private pendingMailOptions: { recoveryCode?: string; mailService?: string } = {};
+  private connectionStage = "Setup";
   private ownPlaintext = new Map<string, ChatMessage>();
   private sequences = new GroupSequenceTracker();
   private knownSpaces = new Map<string, SpaceListEntry>();
@@ -236,7 +238,17 @@ export class XmppService {
     }
     if (!options.password) throw new Error("Ein Passwort ist erforderlich.");
     const domain = account.slice(atIndex + 1);
-    const serviceUrl = await resolveDirectTlsService(options.service, domain);
+    logLine(options.service?.trim()
+      ? "Connect: manueller Direct-TLS-Service"
+      : `Connect: Autodetect für Domain ${domain}`);
+    let serviceUrl: URL;
+    try {
+      serviceUrl = await resolveDirectTlsService(options.service, domain);
+      logLine(`Connect: Ziel ${serviceUrl.hostname}:${serviceUrl.port || 5223}, TLS-Domain ${domain}`);
+    } catch (error) {
+      logError("Connect: Service-Auflösung fehlgeschlagen", error);
+      throw error;
+    }
     if (!isTauri()) {
       throw new Error("Direct TLS und OpenMLS benötigen die native Tauri-Laufzeit.");
     }
@@ -259,13 +271,16 @@ export class XmppService {
       caCertificatePem: options.caCertificatePem,
     });
     installModernSendGuard(xmpp);
+    this.connectionStage = "Setup";
 
     xmpp.on("online", (address: any) => {
       if (this.xmpp !== xmpp) return;
+      logLine("Connect: XMPP-Online-Ereignis empfangen");
       this.ownJid = address?.toString?.() ?? xmpp.jid?.toString?.() ?? account;
     });
     xmpp.on("offline", () => {
       if (this.xmpp !== xmpp) return;
+      logLine("Connect: XMPP offline", "WARN");
       this.xmpp = null;
       this.ownJid = "";
       this.account = "";
@@ -273,7 +288,7 @@ export class XmppService {
       this.pendingMailOptions = {};
       this.emitStatus({ status: "disconnected" });
     });
-    xmpp.on("error", (error: unknown) => this.emitError(errorMessage(error)));
+    xmpp.on("error", (error: unknown) => this.emitError(`[${this.connectionStage}] ${errorMessage(error)}`));
     xmpp.on("stanza", (stanza: Element) => {
       if (stanza.name !== "message" || this.xmpp !== xmpp) return;
       this.stanzaQueue = this.stanzaQueue
@@ -282,6 +297,8 @@ export class XmppService {
     });
 
     try {
+      this.connectionStage = "XMPP-Login (SASL2/Bind2)";
+      logLine(`Connect: ${this.connectionStage}`);
       await xmpp.start();
       this.ownJid = xmpp.jid?.toString?.() || this.ownJid || account;
       this.account = bareJid(this.ownJid || account);
@@ -289,14 +306,25 @@ export class XmppService {
         recoveryCode: options.recoveryCode,
         mailService: options.mailService,
       };
-      if (options.resetIdentity) await this.resetMlsIdentity(xmpp);
+      this.connectionStage = "MLS-Gerät initialisieren";
+      logLine(`Connect: ${this.connectionStage}`);
+      if (options.resetIdentity) {
+        this.connectionStage = "MLS-Identität zurücksetzen";
+        logLine(`Connect: ${this.connectionStage}`);
+        await this.resetMlsIdentity(xmpp);
+        this.connectionStage = "MLS-Gerät initialisieren";
+        logLine(`Connect: ${this.connectionStage}`);
+      }
       const initialization = await this.initializeMlsDevice(xmpp);
       if (initialization.status === "linking") {
+        this.connectionStage = "MLS-Gerät verknüpfen";
+        logLine("Connect: Warte auf Bestätigung durch ein Bestandsgerät");
         this.emitStatus({ status: "linking", jid: this.ownJid });
         return { jid: this.ownJid, status: "linking" };
       }
       return await this.completeConnectedSession(xmpp, initialization.replace);
     } catch (error) {
+      logError(`Connect: ${this.connectionStage} fehlgeschlagen`, error);
       if (this.xmpp === xmpp) this.xmpp = null;
       this.ownJid = "";
       this.account = "";
@@ -936,15 +964,23 @@ export class XmppService {
   }
 
   private async completeConnectedSession(xmpp: XmppClient, replace: boolean): Promise<ConnectResult> {
+    this.connectionStage = "MLS-KeyPackages publizieren";
+    logLine(`Connect: ${this.connectionStage}`);
     await this.publishKeyPackages(xmpp, replace);
+    this.connectionStage = "Spaces laden";
+    logLine(`Connect: ${this.connectionStage}`);
     await this.requestSpaceList(xmpp);
+    this.connectionStage = "Mail initialisieren";
+    logLine(`Connect: ${this.connectionStage}`);
     await this.mail.initialize(
       this.pendingMailOptions.recoveryCode,
       this.pendingMailOptions.mailService,
     ).catch((error: unknown) => {
-      this.emitError(errorMessage(error));
+      this.emitError(`[${this.connectionStage}] ${errorMessage(error)}`);
       return false;
     });
+    this.connectionStage = "verbunden";
+    logLine(`Connect: ${this.connectionStage}`);
     this.emitStatus({ status: "connected", jid: this.ownJid });
     return { jid: this.ownJid, status: "connected" };
   }
@@ -1054,6 +1090,8 @@ export class XmppService {
     if (!this.deviceLink || !this.linkIdentityKey || !this.linkCertificate) {
       throw new Error("Es liegt kein bestätigtes Link-Zertifikat vor.");
     }
+    this.connectionStage = "MLS-Gerät verknüpfen";
+    logLine(`Connect: ${this.connectionStage}`);
     await native.mlsCompleteLink(
       this.account,
       this.linkCertificate,
@@ -1218,7 +1256,13 @@ export class XmppService {
   }
 
   private iqRequest(xmpp: XmppClient, type: "get" | "set", child: Element, to?: string): Promise<Element> {
-    return xmpp.iqCaller.request(xml("iq", { type, ...(to ? { to } : {}) }, child));
+    const operation = `IQ ${type} ${child.getName()} -> ${to ?? "account"}`;
+    logLine(operation, "DEBUG");
+    return xmpp.iqCaller.request(xml("iq", { type, ...(to ? { to } : {}) }, child))
+      .catch((error: unknown) => {
+        logError(`${operation} fehlgeschlagen`, error);
+        throw error;
+      });
   }
 
   private rememberOwnPlaintext(message: ChatMessage): void {
@@ -1253,6 +1297,7 @@ export class XmppService {
   }
 
   private emitError(message: string): void {
+    logLine(message, "ERROR");
     for (const listener of this.errorListeners) listener(message);
   }
 }

@@ -1,3 +1,5 @@
+mod logging;
+
 use std::{
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
@@ -22,6 +24,16 @@ pub fn run() {
         .setup(|app| {
             let directory = app.path().app_data_dir()?;
             std::fs::create_dir_all(&directory)?;
+            let log_dir = app
+                .path()
+                .app_log_dir()
+                .unwrap_or_else(|_| directory.clone());
+            logging::init(log_dir, Some(app.handle().clone()));
+            let default_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                log::error!("PANIC: {info}");
+                default_hook(info);
+            }));
             let identities = IdentityStore::open(&directory.join("xmpp-mls.sqlite3"))?;
             app.manage(AppState {
                 mls: Mutex::new(MlsEngine::new(identities)?),
@@ -30,6 +42,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            logging_status,
+            logging_write,
             direct_tls_autodetect,
             direct_tls_connect,
             direct_tls_write,
@@ -74,8 +88,29 @@ pub fn run() {
 }
 
 #[tauri::command]
+fn logging_status() -> String {
+    logging::log_file_path()
+}
+
+#[tauri::command]
+fn logging_write(level: String, message: String) {
+    logging::write_frontend(&level, &message);
+}
+
+#[tauri::command]
 async fn direct_tls_autodetect(domain: String) -> Result<DetectedConnection, String> {
-    autodetect(&domain).await.map_err(error_string)
+    log::info!("autodetect started for domain={domain}");
+    let result = autodetect(&domain).await;
+    match &result {
+        Ok(detected) => log::info!(
+            "autodetect resolved host={} port={} source={}",
+            detected.host,
+            detected.port,
+            detected.source
+        ),
+        Err(error) => log::error!("autodetect failed: {error:#}"),
+    }
+    result.map_err(error_string)
 }
 
 #[tauri::command]
@@ -86,11 +121,16 @@ async fn direct_tls_connect(
     server_name: String,
     ca_certificate_pem: Option<String>,
 ) -> Result<u64, String> {
-    state
+    log::info!("direct TLS connect started for {host}:{port}, SNI={server_name}");
+    let result = state
         .transport
         .connect(&host, port, &server_name, ca_certificate_pem.as_deref())
-        .await
-        .map_err(error_string)
+        .await;
+    match &result {
+        Ok(id) => log::info!("direct TLS connected, connection={id}"),
+        Err(error) => log::error!("direct TLS connect failed: {error:#}"),
+    }
+    result.map_err(error_string)
 }
 
 #[tauri::command]

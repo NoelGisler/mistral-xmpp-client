@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 export interface DirectTlsReadResult {
   data: string;
@@ -9,6 +10,12 @@ export interface DetectedConnection {
   host: string;
   port: number;
   source: string;
+}
+
+export interface LogEvent {
+  level: string;
+  message: string;
+  target: string;
 }
 
 export interface DeviceIdentity {
@@ -75,6 +82,9 @@ export async function nativeInvoke<T>(command: string, args: Record<string, unkn
 }
 
 export const native = {
+  loggingStatus: () => nativeInvoke<string>("logging_status"),
+  loggingWrite: (level: string, message: string) =>
+    nativeInvoke<void>("logging_write", { level, message }),
   directTlsAutodetect: (domain: string) =>
     nativeInvoke<DetectedConnection>("direct_tls_autodetect", { domain }),
   directTlsConnect: (host: string, port: number, serverName: string, caCertificatePem?: string) =>
@@ -145,3 +155,8 @@ export const native = {
   mailCursorSave: (account: string, cursor: string) =>
     nativeInvoke<void>("mail_cursor_save", { account, cursor }),
 };
+
+export async function onNativeLog(listener: (event: LogEvent) => void): Promise<() => void> {
+  if (!isTauri()) return () => undefined;
+  return listen<LogEvent>("xmpp://log", (event) => listener(event.payload));
+}

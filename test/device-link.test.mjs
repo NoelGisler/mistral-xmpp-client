@@ -23,7 +23,10 @@ const pending = {
 function nativeMock(handler) {
   globalThis.window = {
     __TAURI_INTERNALS__: {
-      invoke: async (command, args) => handler(command, args),
+      invoke: async (command, args) => {
+        if (command === "logging_write") return null;
+        return handler(command, args);
+      },
     },
   };
 }
