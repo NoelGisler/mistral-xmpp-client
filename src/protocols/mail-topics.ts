@@ -1,12 +1,13 @@
 import xml, { Element } from "@xmpp/xml";
-import { bareJid, normalizeSubject } from "../messages.js";
+import { bareJid } from "../messages.js";
 import { decodeBase64, encodeBase64, sha256 } from "./binary.js";
 import { parseXmlElement } from "./envelope.js";
-import { verifyDetachedMailSignature } from "./openpgp.js";
-import type { PublicKey } from "openpgp";
+import { MAIL_NAMESPACE } from "./mail-crypto.js";
 
-export const MAIL_NAMESPACE = "urn:xmpp:mail-topics:0";
+export { MAIL_NAMESPACE };
 export const REACTIONS_NAMESPACE = "urn:xmpp:reactions:0";
+export const MLS_NAMESPACE = "urn:xmpp:mls:0";
+
 const CHANGE_ELEMENTS = ["start", "add", "remove", "owner", "end", "reopen", "left"] as const;
 
 export interface MailMember {
@@ -18,37 +19,46 @@ export interface MailMember {
 export interface MailRecordData {
   size: number;
   sha256: string;
+  key: string;
   keyHash: string;
+  url?: string;
 }
 
 export interface MailRecord {
   id: string;
-  bytes: Uint8Array;
+  jws: string;
+  payload: Uint8Array;
   element: Element;
-  signature: string;
   topic: string;
   side?: string;
   part: string;
   number: number;
   received: string;
   author?: string;
+  identityKey?: string;
+  groupId?: string;
+  epoch?: number;
   previous?: string;
   ended: boolean;
   data?: MailRecordData;
   members: MailMember[];
   change?: Element;
+  changes: Element[];
 }
 
 export interface MailEntry {
   topic: string;
   record: MailRecord;
-  keyPackets: { from?: string; packet: string }[];
   data?: string;
+  commits: Element[];
+  welcome?: Element;
+  topicKey?: { groupId: string; epoch: number; mailKey: string; wrapped: string };
   element: Element;
 }
 
 export interface MailLetter {
   element: Element;
+  jws: string;
   topic: string;
   side?: string;
   sent: string;
@@ -62,10 +72,13 @@ export interface MailLetter {
   corrects?: string;
   importance: "quiet" | "normal" | "important";
   reactions?: { target: string; emoji: string };
+  ask?: string[];
+  origin?: string;
 }
 
 export interface MailContent {
   element: Element;
+  jws: string;
   from: string;
   sent: string;
   text: string;
@@ -73,6 +86,17 @@ export interface MailContent {
   edited: boolean;
   outcome?: string;
   unknownElements: string[];
+  attachments: MailAttachment[];
+  forwarded: string[];
+}
+
+export interface MailAttachment {
+  name: string;
+  type: string;
+  size: number;
+  sha256: string;
+  key: string;
+  display?: string;
 }
 
 export interface MailTopicState {
@@ -85,6 +109,21 @@ export interface MailTopicState {
   latestReceived?: string;
   ended: boolean;
   side?: string;
+  groupId?: string;
+  epoch?: number;
+}
+
+export interface MailKeyInfo {
+  id: string;
+  backup?: string;
+}
+
+export interface TopicKeyEntry {
+  topic: string;
+  side?: string;
+  groupId: string;
+  epoch: number;
+  wrapped: string;
 }
 
 export function randomTopicJid(service: string): string {
@@ -104,6 +143,8 @@ export function buildContent(input: {
   reply?: boolean;
   edited?: boolean;
   outcome?: string;
+  attachments?: MailAttachment[];
+  forwarded?: string[];
 }): Element {
   const from = bareJid(input.from);
   if (!from || !input.sent || Number.isNaN(Date.parse(input.sent)) || !input.text.trim()) {
@@ -118,6 +159,20 @@ export function buildContent(input: {
   },
     xml("text", {}, input.text),
     ...(input.outcome?.trim() ? [xml("outcome", {}, input.outcome.trim())] : []),
+    ...(input.attachments ?? []).map((att) =>
+      xml("attachment", {
+        xmlns: MAIL_NAMESPACE,
+        name: att.name,
+        type: att.type,
+        size: String(att.size),
+        sha256: att.sha256,
+        key: att.key,
+        ...(att.display ? { display: att.display } : {}),
+      }),
+    ),
+    ...(input.forwarded ?? []).map((fwd) =>
+      xml("forwarded", { xmlns: MAIL_NAMESPACE }, xml("content", {}, fwd)),
+    ),
   );
 }
 
@@ -132,12 +187,24 @@ export function parseContent(xmlText: string): MailContent {
   if (!from || !sent || Number.isNaN(Date.parse(sent)) || !text.trim()) {
     throw new Error("Mail-Content ohne Absender, Zeit oder Text.");
   }
-  const known = new Set(["text", "outcome"]);
+  const known = new Set(["text", "outcome", "attachment", "forwarded"]);
   const unknownElements = element.getChildElements()
     .filter((child) => child.getNS() !== MAIL_NAMESPACE || !known.has(child.getName()))
     .map((child) => `${child.getNS()}:${child.getName()}`);
+  const attachments = element.getChildren("attachment", MAIL_NAMESPACE).map((att) => ({
+    name: att.attrs.name ?? "",
+    type: att.attrs.type ?? "application/octet-stream",
+    size: Number(att.attrs.size ?? 0),
+    sha256: att.attrs.sha256 ?? "",
+    key: att.attrs.key ?? "",
+    display: att.attrs.display,
+  }));
+  const forwarded = element.getChildren("forwarded", MAIL_NAMESPACE)
+    .map((fwd) => fwd.getChildText("content", MAIL_NAMESPACE) ?? "")
+    .filter((text) => text.length > 0);
   return {
     element,
+    jws: "",
     from,
     sent,
     text,
@@ -145,6 +212,8 @@ export function parseContent(xmlText: string): MailContent {
     edited: element.attrs.edited === "true",
     outcome: element.getChildText("outcome", MAIL_NAMESPACE) ?? undefined,
     unknownElements,
+    attachments,
+    forwarded,
   };
 }
 
@@ -161,17 +230,18 @@ export function buildLetter(input: {
   corrects?: string;
   importance?: "quiet" | "normal" | "important";
   reactions?: { target: string; emoji: string };
+  ask?: string[];
+  origin?: string;
 }): Element {
   const topic = bareJid(input.topic);
   const recipients = input.recipients.map(bareJid);
-  const subject = normalizeSubject(input.subject ?? "");
   if (!topic.includes("@") || !input.sent || Number.isNaN(Date.parse(input.sent)) || recipients.length === 0 ||
       new Set(recipients).size !== recipients.length || recipients.some((jid) => !jid)) {
     throw new Error("Ungültiger Mail Letter.");
   }
   if (input.side !== undefined && !/^[0-9a-f]{16}$/.test(input.side)) throw new Error("Ungültige Side-Thread-ID.");
-  if (!input.side && !subject) throw new Error("Ein Main-Thread-Letter benötigt ein Subject.");
-  if (input.side && subject) throw new Error("Ein Side Letter darf kein Subject haben.");
+  if (!input.side && !input.subject?.trim()) throw new Error("Ein Main-Thread-Letter benötigt ein Subject.");
+  if (input.side && input.subject?.trim()) throw new Error("Ein Side Letter darf kein Subject haben.");
   if (!input.content && !input.change && !input.reactions) throw new Error("Letter ohne Inhalt oder Änderung.");
   const changes = input.change ? validateChanges(input.change) : [];
   return xml("letter", {
@@ -184,10 +254,12 @@ export function buildLetter(input: {
     ...(input.corrects ? { corrects: input.corrects } : {}),
     ...(input.importance && input.importance !== "normal" ? { importance: input.importance } : {}),
   },
-    ...(!input.side ? [xml("subject", {}, subject)] : []),
+    ...(!input.side && input.subject ? [xml("subject", {}, input.subject.trim())] : []),
     ...changes,
+    ...(input.ask ?? []).map((jid) => xml("ask", { xmlns: MAIL_NAMESPACE, jid: bareJid(jid) })),
     ...(input.reactions ? [xml("reactions", { xmlns: REACTIONS_NAMESPACE, id: input.reactions.target },
       xml("reaction", {}, input.reactions.emoji))] : []),
+    ...(input.origin ? [xml("origin", { xmlns: MAIL_NAMESPACE, entry: input.origin })] : []),
     ...recipients.map((jid) => xml("to", { jid })),
     ...(input.content ? [xml("content", {}, input.content)] : []),
   );
@@ -203,13 +275,13 @@ export function parseLetter(xmlText: string): MailLetter {
   const side = element.attrs.side;
   const recipients = element.getChildren("to", MAIL_NAMESPACE).map((recipient) => bareJid(recipient.attrs.jid ?? ""));
   const subjectText = element.getChildText("subject", MAIL_NAMESPACE);
-  const subject = subjectText?.trim() ? subjectText : undefined;
+  const subject = subjectText?.trim() ? subjectText.trim() : undefined;
   if (!topic.includes("@") || !sent || Number.isNaN(Date.parse(sent)) || recipients.length === 0 ||
       recipients.some((jid) => !jid) || new Set(recipients).size !== recipients.length) {
     throw new Error("Mail Letter ohne gültige Topic, Zeit oder Empfänger.");
   }
   if (side !== undefined && !/^[0-9a-f]{16}$/.test(side)) throw new Error("Ungültige Side-Thread-ID.");
-  if (!side && !normalizeSubject(subject ?? "")) throw new Error("Main-Thread-Letter ohne Subject.");
+  if (!side && !subject) throw new Error("Main-Thread-Letter ohne Subject.");
   if (side && subject !== undefined) throw new Error("Side Letter mit verbotenem Subject.");
   const reactions = element.getChild("reactions", REACTIONS_NAMESPACE);
   const reaction = reactions?.getChildText("reaction", REACTIONS_NAMESPACE);
@@ -217,12 +289,15 @@ export function parseLetter(xmlText: string): MailLetter {
   const importance = element.attrs.importance ?? "normal";
   if (!["quiet", "normal", "important"].includes(importance)) throw new Error("Ungültige Mail-Wichtigkeit.");
   const changes = element.getChildElements().filter((child) => isChange(child));
+  const ask = element.getChildren("ask", MAIL_NAMESPACE).map((a) => bareJid(a.attrs.jid ?? "")).filter(Boolean);
+  const origin = element.getChild("origin", MAIL_NAMESPACE)?.attrs.entry;
   return {
     element,
+    jws: "",
     topic,
     side,
     sent,
-    subject: subject == null ? undefined : normalizeSubject(subject),
+    subject,
     recipients,
     content: element.getChildText("content", MAIL_NAMESPACE) || undefined,
     change: changes[0],
@@ -232,198 +307,195 @@ export function parseLetter(xmlText: string): MailLetter {
     corrects: element.attrs.corrects,
     importance: importance as MailLetter["importance"],
     reactions: reactions && reaction ? { target: reactions.attrs.id ?? "", emoji: reaction } : undefined,
+    ask: ask.length > 0 ? ask : undefined,
+    origin,
+  };
+}
+
+export function buildMailKeyGet(): Element {
+  return xml("mail-key", { xmlns: MAIL_NAMESPACE });
+}
+
+export function buildMailKeyStore(input: {
+  id: string;
+  backup: string;
+  replace?: "stolen" | "lost";
+  previous?: string;
+}): Element {
+  if (!/^[0-9a-f]{32}$/.test(input.id)) throw new Error("Ungültige Mail-Key-ID.");
+  decodeBase64(input.backup);
+  return xml("mail-key", {
+    xmlns: MAIL_NAMESPACE,
+    id: input.id,
+    ...(input.replace ? { replace: input.replace } : {}),
+    ...(input.previous ? { previous: input.previous } : {}),
+  }, input.backup);
+}
+
+export function parseMailKey(stanza: Element): MailKeyInfo | null {
+  const el = stanza.getChild("mail-key", MAIL_NAMESPACE) ??
+    (stanza.getName() === "mail-key" && stanza.getNS() === MAIL_NAMESPACE ? stanza : null);
+  if (!el) return null;
+  const id = el.attrs.id;
+  const backup = el.getText().trim();
+  return {
+    id: id ?? "",
+    backup: backup || undefined,
+  };
+}
+
+export function buildTopicKeysStore(input: {
+  mailKeyId: string;
+  keys: TopicKeyEntry[];
+}): Element {
+  if (!/^[0-9a-f]{32}$/.test(input.mailKeyId)) throw new Error("Ungültige Mail-Key-ID.");
+  return xml("topic-keys", { xmlns: MAIL_NAMESPACE, "mail-key": input.mailKeyId },
+    ...input.keys.map((k) =>
+      xml("topic-key", {
+        topic: k.topic,
+        ...(k.side ? { side: k.side } : {}),
+        "group-id": k.groupId,
+        epoch: String(k.epoch),
+      }, k.wrapped),
+    ),
+  );
+}
+
+export function buildTopicKeysGet(after?: string, max?: number): Element {
+  return xml("topic-keys", {
+    xmlns: MAIL_NAMESPACE,
+    ...(after ? { after } : {}),
+    ...(max ? { max: String(max) } : {}),
+  });
+}
+
+export function parseTopicKeys(stanza: Element): { mailKeyId?: string; keys: TopicKeyEntry[]; cursor?: string; complete: boolean } {
+  const el = stanza.getChild("topic-keys", MAIL_NAMESPACE) ??
+    (stanza.getName() === "topic-keys" && stanza.getNS() === MAIL_NAMESPACE ? stanza : null);
+  if (!el) return { keys: [], complete: true };
+  const keys = el.getChildren("topic-key", MAIL_NAMESPACE).map((tk) => ({
+    topic: bareJid(tk.attrs.topic ?? ""),
+    side: tk.attrs.side,
+    groupId: tk.attrs["group-id"] ?? "",
+    epoch: Number(tk.attrs.epoch ?? 0),
+    wrapped: tk.getText().trim(),
+  }));
+  return {
+    mailKeyId: el.attrs["mail-key"],
+    keys,
+    cursor: el.attrs.cursor,
+    complete: el.attrs.complete === "true",
+  };
+}
+
+export function buildPrivateStore(version: number, sealed: string): Element {
+  return xml("private", { xmlns: MAIL_NAMESPACE, version: String(version) }, sealed);
+}
+
+export function buildPrivateGet(): Element {
+  return xml("private", { xmlns: MAIL_NAMESPACE });
+}
+
+export function buildPrepare(input: {
+  deviceId: string;
+  change?: Element | Element[];
+  recipients: string[];
+  groupId?: string;
+  epoch?: number;
+  side?: string;
+}): Element {
+  const changes = input.change ? validateChanges(input.change) : [];
+  return xml("prepare", {
+    xmlns: MAIL_NAMESPACE,
+    device: input.deviceId,
+    ...(input.groupId ? { "group-id": input.groupId } : {}),
+    ...(input.epoch !== undefined ? { epoch: String(input.epoch) } : {}),
+    ...(input.side ? { side: input.side } : {}),
+  },
+    ...changes,
+    ...input.recipients.map((jid) => xml("to", { jid: bareJid(jid) })),
+  );
+}
+
+export function parsePrepared(stanza: Element): {
+  entry?: Element;
+  parameters?: Element;
+  commits: Element[];
+  proposals?: Element;
+  proposalsFile?: { url: string; size: number; sha256: string };
+  refused: string[];
+  noDevice: string[];
+  join: boolean;
+} {
+  const prepared = stanza.getChild("prepared", MAIL_NAMESPACE);
+  if (!prepared) throw new Error("Antwort ohne <prepared/>.");
+  const refused = prepared.getChildren("refused", MAIL_NAMESPACE).map((r) => bareJid(r.attrs.jid ?? "")).filter(Boolean);
+  const noDevice = prepared.getChildren("no-device", MAIL_NAMESPACE).map((n) => bareJid(n.attrs.jid ?? "")).filter(Boolean);
+  const pf = prepared.getChild("proposals-file", MAIL_NAMESPACE);
+  return {
+    entry: prepared.getChild("entry", MAIL_NAMESPACE) ?? undefined,
+    parameters: prepared.getChild("parameters", MLS_NAMESPACE) ?? undefined,
+    commits: prepared.getChildren("commit", MLS_NAMESPACE),
+    proposals: prepared.getChild("proposals", MLS_NAMESPACE) ?? undefined,
+    proposalsFile: pf ? { url: pf.attrs.url ?? "", size: Number(pf.attrs.size ?? 0), sha256: pf.attrs.sha256 ?? "" } : undefined,
+    refused,
+    noDevice,
+    join: prepared.attrs.join === "true",
   };
 }
 
 export function buildPost(input: {
+  groupId: string;
+  epoch: number;
   change?: Element | Element[];
-  keyPackets: Map<string, string>;
   recipients: string[];
   data: string;
-  keyHash: string;
-  size: number;
-  sha256: string;
+  dataKey: string;
+  dataKeyHash: string;
   side?: string;
+  create?: Element;
+  commit?: Element;
+  files?: { size: number; sha256: string; url: string }[];
 }): Element {
-  if (input.data.length > 65_536) {
-    throw new Error("Letters über 64 KiB benötigen HTTP File Upload; dieser ist noch nicht implementiert.");
-  }
-  if (input.side !== undefined && !/^[0-9a-f]{16}$/.test(input.side)) throw new Error("Ungültige Side-Thread-ID.");
-  const packets = input.recipients.map((jid) => {
-    const packet = input.keyPackets.get(jid);
-    if (!packet) throw new Error(`Key Packet für ${jid} fehlt.`);
-    return xml("to", { jid }, packet);
-  });
+  const changes = input.change ? validateChanges(input.change) : [];
   return xml("post", {
     xmlns: MAIL_NAMESPACE,
+    "group-id": input.groupId,
+    epoch: String(input.epoch),
     ...(input.side ? { side: input.side } : {}),
   },
-    ...(input.change ? validateChanges(input.change) : []),
-    ...packets,
+    ...changes,
+    ...input.recipients.map((jid) => xml("to", { jid: bareJid(jid) })),
     xml("data", {
-      "key-hash": input.keyHash,
-      size: String(input.size),
-      sha256: input.sha256,
+      key: input.dataKey,
+      "key-hash": input.dataKeyHash,
     }, input.data),
+    ...(input.create ? [input.create] : []),
+    ...(input.commit ? [input.commit] : []),
+    ...(input.files ?? []).map((f) =>
+      xml("file", { xmlns: MAIL_NAMESPACE, size: String(f.size), sha256: f.sha256, url: f.url }),
+    ),
   );
 }
 
-export function buildResealRequest(input: {
-  jid: string;
-  keys: { entry: string; packet: string }[];
-  side?: string;
-}): Element {
-  const jid = bareJid(input.jid);
-  if (!jid) throw new Error("Reseal ohne gültige JID.");
-  if (input.keys.length === 0 || input.keys.length > 100) {
-    throw new Error("Reseal benötigt zwischen 1 und 100 Key Packets.");
-  }
-  if (input.side !== undefined && !/^[0-9a-f]{16}$/.test(input.side)) throw new Error("Ungültige Side-Thread-ID.");
-  return xml("reseal", {
-    xmlns: MAIL_NAMESPACE,
-    jid,
-    ...(input.side ? { side: input.side } : {}),
-  }, ...input.keys.map((key) => {
-    if (decodeBase64(key.entry).length !== 32) throw new Error("Reseal-Key mit ungültiger Entry-ID.");
-    decodeBase64(key.packet);
-    return xml("key", { entry: key.entry }, key.packet);
-  }));
-}
-
-export function buildSupplyRequest(entries: Element[]): Element {
-  if (entries.length === 0) throw new Error("Supply ohne Entries.");
-  return xml("supply", { xmlns: MAIL_NAMESPACE }, ...entries);
-}
-
-export function parseHistoryMissing(stanza: Element): string[] {
-  const error = stanza.getChild("error");
-  const missing = stanza.getChild("history-missing", MAIL_NAMESPACE)
-    ?? error?.getChild("history-missing", MAIL_NAMESPACE);
-  if (!missing) return [];
-  return missing.getChildren("missing", MAIL_NAMESPACE)
-    .map((element) => element.attrs.entry ?? "")
-    .filter((entry) => entry.length > 0);
-}
-
-export async function parseMailEntry(
-  element: Element,
-  topicFallback?: string,
-): Promise<MailEntry> {
-  const recordElement = element.getChild("record", MAIL_NAMESPACE);
-  const encodedRecord = recordElement?.getText().trim();
-  const signature = recordElement?.attrs.signature;
-  if (!recordElement || !encodedRecord || !signature) throw new Error("Mail Entry ohne signierten Record.");
-  const bytes = decodeBase64(encodedRecord);
-  const recordXml = parseXmlElement(new TextDecoder().decode(bytes));
-  if (recordXml.getName() !== "record" || recordXml.getNS() !== MAIL_NAMESPACE || recordXml.attrs.version !== "1") {
-    throw new Error("Ungültiger Mail Record.");
-  }
-  const topic = bareJid(recordXml.attrs.topic ?? topicFallback ?? "");
-  const part = recordXml.attrs.part ?? "";
-  const number = Number(recordXml.attrs.number);
-  const received = recordXml.attrs.received ?? "";
-  const side = recordXml.attrs.side;
-  if (!topic.includes("@") || !/^[0-9a-f]{16}$/.test(part) || !Number.isSafeInteger(number) || number < 1 ||
-      !received || Number.isNaN(Date.parse(received)) || (side !== undefined && !/^[0-9a-f]{16}$/.test(side))) {
-    throw new Error("Mail Record mit ungültigen Pflichtangaben.");
-  }
-  if (topicFallback && bareJid(topicFallback) !== topic) throw new Error("Mail Entry und Record nennen verschiedene Topics.");
-  const previous = recordXml.attrs.previous;
-  if (previous !== undefined && decodeBase64(previous).length !== 32) throw new Error("Ungültige Previous-Record-ID.");
-  const dataElement = recordXml.getChild("data", MAIL_NAMESPACE);
-  let data: MailRecordData | undefined;
-  if (dataElement) {
-    if (dataElement.attrs.url) throw new Error("Externe Mail-Daten benötigen HTTP File Upload.");
-    const size = Number(dataElement.attrs.size);
-    const digest = decodeBase64(dataElement.attrs.sha256 ?? "");
-    const keyHash = decodeBase64(dataElement.attrs["key-hash"] ?? "");
-    if (!Number.isSafeInteger(size) || size < 1 || digest.length !== 32 || keyHash.length !== 32) {
-      throw new Error("Ungültige Data-Angaben im Mail Record.");
-    }
-    data = { size, sha256: dataElement.attrs.sha256, keyHash: dataElement.attrs["key-hash"] };
-  }
-  const members = recordXml.getChildren("member", MAIL_NAMESPACE).map((member) => ({
-    jid: bareJid(member.attrs.jid ?? ""),
-    owner: member.attrs.owner === "true",
-    since: member.attrs.since,
-  }));
-  if (members.length === 0 || members.some((member) => !member.jid) || members.filter((member) => member.owner).length > 1) {
-    throw new Error("Ungültige Member-Liste im Mail Record.");
-  }
-  const dataText = element.getChild("data", MAIL_NAMESPACE)?.getText().trim();
-  if (element.getChild("data", MAIL_NAMESPACE)?.attrs.url) {
-    throw new Error("Externe Mail-Daten werden noch nicht unterstützt.");
-  }
+export function parsePosted(stanza: Element): {
+  entry?: Element;
+  historyMissing: string[];
+} {
+  const posted = stanza.getChild("posted", MAIL_NAMESPACE);
+  if (!posted) throw new Error("Post-Antwort ohne <posted/>.");
+  const historyMissing = posted.getChild("history-missing", MAIL_NAMESPACE)
+    ?.getChildren("missing", MAIL_NAMESPACE)
+    .map((m) => m.attrs.entry ?? "")
+    .filter(Boolean) ?? [];
   return {
-    topic,
-    record: {
-      id: encodeBase64(await sha256(bytes)),
-      bytes,
-      element: recordXml,
-      signature,
-      topic,
-      side,
-      part,
-      number,
-      received,
-      author: recordXml.attrs.author ? bareJid(recordXml.attrs.author) : undefined,
-      previous,
-      ended: recordXml.attrs.ended === "true",
-      data,
-      members,
-      change: recordXml.getChildElements().find((child) => isChange(child)),
-    },
-    keyPackets: element.getChildren("key", MAIL_NAMESPACE).map((key) => ({
-      from: key.attrs.from ? bareJid(key.attrs.from) : undefined,
-      packet: key.getText().trim(),
-    })).filter((key) => key.packet.length > 0),
-    data: dataText || undefined,
-    element,
+    entry: posted.getChild("entry", MAIL_NAMESPACE) ?? undefined,
+    historyMissing,
   };
 }
 
-export async function verifyRecord(
-  entry: MailEntry,
-  serviceCertificate: PublicKey,
-): Promise<void> {
-  await verifyDetachedMailSignature({
-    recordBytes: entry.record.bytes,
-    signature: entry.record.signature,
-    certificate: serviceCertificate,
-  });
-}
-
-export function validateRecordLetter(entry: MailEntry, letter: MailLetter): void {
-  const record = entry.record;
-  if (record.topic !== letter.topic || record.side !== letter.side ||
-      record.members.map((member) => member.jid).join("\n") !== letter.recipients.join("\n")) {
-    throw new Error("Letter passt nicht zu Topic, Side Thread oder Member-Liste im Record.");
-  }
-  const recordChanges = record.element.getChildElements().filter((child) => isChange(child));
-  const letterChanges = letter.element.getChildElements().filter((child) => isChange(child));
-  if (recordChanges.length !== letterChanges.length || recordChanges.some((change, index) => {
-    const other = letterChanges[index];
-    return change.getName() !== other.getName() || change.attrs.jid !== other.attrs.jid ||
-      change.attrs.history !== other.attrs.history;
-  })) {
-    throw new Error("Letter-Änderung passt nicht zum signierten Record.");
-  }
-  if (letter.content && !record.data) throw new Error("Record ohne Data-Angaben für einen Letter.");
-}
-
-export function validateContentAuthor(letter: MailLetter, content: MailContent, author?: string): void {
-  if (!letter.content || content.from !== bareJid(author ?? "") || content.sent !== letter.sent) {
-    throw new Error("Content-Absender oder Sendezeit passt nicht zum Letter/Record.");
-  }
-  if (letter.corrects && !content.edited) throw new Error("Korrektur ohne edited='true'.");
-  if (letter.replyTo && !content.reply) throw new Error("Antwort ohne reply='true'.");
-}
-
-export function parsePostedEntry(stanza: Element): Promise<MailEntry> {
-  const posted = stanza.getChild("posted", MAIL_NAMESPACE);
-  const entry = posted?.getChild("entry", MAIL_NAMESPACE);
-  if (!entry) throw new Error("Post-Antwort ohne <posted/><entry/>.");
-  return parseMailEntry(entry);
+export function buildDeliver(entry: Element): Element {
+  return xml("deliver", { xmlns: MAIL_NAMESPACE }, entry);
 }
 
 export function buildMailboxRequest(after?: string, max = 50): Element {
@@ -451,17 +523,24 @@ export function parseMailbox(stanza: Element): {
   };
 }
 
-export function buildHistoryRequest(before: string, max = 20, side?: string): Element {
-  if (!before || !Number.isSafeInteger(max) || max < 1 || max > 100) throw new Error("Ungültige History-Anfrage.");
+export function buildHistoryRequest(input: {
+  before?: string;
+  from?: string;
+  max?: number;
+  side?: string;
+}): Element {
+  const max = input.max ?? 20;
+  if (!Number.isSafeInteger(max) || max < 1 || max > 100) throw new Error("Ungültige History-Anfrage.");
   return xml("history", {
     xmlns: MAIL_NAMESPACE,
-    before,
+    ...(input.before ? { before: input.before } : {}),
+    ...(input.from ? { from: input.from } : {}),
     max: String(max),
-    ...(side ? { side } : {}),
+    ...(input.side ? { side: input.side } : {}),
   });
 }
 
-export function buildMailPosition(delivered: string, read?: string, side?: string): Element {
+export function buildPosition(delivered: string, read?: string, side?: string): Element {
   if (decodeBase64(delivered).length !== 32 || (read !== undefined && decodeBase64(read).length !== 32)) {
     throw new Error("Mail-Positionen verwenden Entry-IDs.");
   }
@@ -473,33 +552,226 @@ export function buildMailPosition(delivered: string, read?: string, side?: strin
   });
 }
 
-export function buildCertificateRequest(topic?: string, fingerprint?: string): Element {
-  return xml("certificate", {
+export function buildPositionsGet(side?: string): Element {
+  return xml("positions", { xmlns: MAIL_NAMESPACE, ...(side ? { side } : {}) });
+}
+
+export function buildLeave(topic: string, block?: boolean): Element {
+  return xml("leave", {
     xmlns: MAIL_NAMESPACE,
-    ...(topic ? { topic: bareJid(topic) } : {}),
-    ...(fingerprint ? { fingerprint: fingerprint.toLowerCase() } : {}),
+    topic: bareJid(topic),
+    ...(block !== undefined ? { block: block ? "true" : "false" } : {}),
   });
 }
 
-export function buildKeysRequest(): Element {
-  return xml("keys", { xmlns: MAIL_NAMESPACE });
+export function buildSigningKeysGet(): Element {
+  return xml("signing-keys", { xmlns: MAIL_NAMESPACE });
 }
 
-export function buildKeysPublish(certificate: string, keyBackup: string): Element {
-  decodeBase64(certificate);
-  decodeBase64(keyBackup);
-  return xml("keys", { xmlns: MAIL_NAMESPACE },
-    xml("certificate", {}, certificate),
-    xml("key-backup", {}, keyBackup),
+export function parseSigningKeys(stanza: Element): { id: string; from?: string; until?: string; key: string }[] {
+  const el = stanza.getChild("signing-keys", MAIL_NAMESPACE);
+  if (!el) return [];
+  return el.getChildren("signing-key", MAIL_NAMESPACE).map((sk) => ({
+    id: sk.attrs.id ?? "",
+    from: sk.attrs.from,
+    until: sk.attrs.until,
+    key: sk.getText().trim(),
+  }));
+}
+
+export function buildLimitsGet(): Element {
+  return xml("limits", { xmlns: MAIL_NAMESPACE });
+}
+
+export function parseLimits(stanza: Element): {
+  retention?: number;
+  delivery?: number;
+  maxLetter?: number;
+  maxFile?: number;
+  maxMembers?: number;
+} {
+  const el = stanza.getChild("limits", MAIL_NAMESPACE);
+  if (!el) return {};
+  return {
+    retention: el.attrs.retention ? Number(el.attrs.retention) : undefined,
+    delivery: el.attrs.delivery ? Number(el.attrs.delivery) : undefined,
+    maxLetter: el.attrs["max-letter"] ? Number(el.attrs["max-letter"]) : undefined,
+    maxFile: el.attrs["max-file"] ? Number(el.attrs["max-file"]) : undefined,
+    maxMembers: el.attrs["max-members"] ? Number(el.attrs["max-members"]) : undefined,
+  };
+}
+
+export function buildStorageGet(): Element {
+  return xml("storage", { xmlns: MAIL_NAMESPACE });
+}
+
+export function buildWanted(input: {
+  entries: string[];
+  side?: string;
+}): Element {
+  if (input.entries.length === 0 || input.entries.length > 100) {
+    throw new Error("Wanted benötigt zwischen 1 und 100 Entries.");
+  }
+  return xml("wanted", { xmlns: MAIL_NAMESPACE, ...(input.side ? { side: input.side } : {}) },
+    ...input.entries.map((entry) => xml("missing", { entry })),
   );
 }
 
-export function parseKeys(stanza: Element): { certificate?: string; keyBackup?: string } {
-  const keys = stanza.getChild("keys", MAIL_NAMESPACE);
+export function buildSupply(entries: Element[]): Element {
+  if (entries.length === 0) throw new Error("Supply ohne Entries.");
+  return xml("supply", { xmlns: MAIL_NAMESPACE }, ...entries);
+}
+
+export function buildTopicSettings(input: {
+  jid: string;
+  muted?: boolean;
+  keep?: "yes" | "no";
+  accepted?: boolean;
+  read?: { entry: string; side?: string };
+}): Element {
+  return xml("topic", {
+    xmlns: MAIL_NAMESPACE,
+    jid: bareJid(input.jid),
+    ...(input.muted !== undefined ? { muted: input.muted ? "true" : "false" } : {}),
+    ...(input.keep ? { keep: input.keep } : {}),
+    ...(input.accepted !== undefined ? { accepted: input.accepted ? "true" : "false" } : {}),
+  },
+    ...(input.read ? [xml("read", { entry: input.read.entry, ...(input.read.side ? { side: input.read.side } : {}) })] : []),
+  );
+}
+
+export function buildStore(topic: string, entries: Element[]): Element {
+  return xml("store", { xmlns: MAIL_NAMESPACE, topic: bareJid(topic) }, ...entries);
+}
+
+export function buildInvitation(author: string, claim: Element, side?: string): Element {
+  return xml("invitation", {
+    xmlns: MAIL_NAMESPACE,
+    author: bareJid(author),
+    ...(side ? { side } : {}),
+  }, claim);
+}
+
+export async function parseMailEntry(
+  element: Element,
+  topicFallback?: string,
+): Promise<MailEntry> {
+  const recordElement = element.getChild("record", MAIL_NAMESPACE);
+  const jws = recordElement?.getText().trim();
+  if (!recordElement || !jws) throw new Error("Mail Entry ohne signierten Record.");
+  const parts = jws.split(".");
+  if (parts.length !== 3) throw new Error("Record-JWS hat ungültiges Format.");
+  const payload = decodeBase64(parts[1].replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - parts[1].length % 4) % 4));
+  const recordXml = parseXmlElement(new TextDecoder().decode(payload));
+  if (recordXml.getName() !== "record" || recordXml.getNS() !== MAIL_NAMESPACE || recordXml.attrs.version !== "1") {
+    throw new Error("Ungültiger Mail Record.");
+  }
+  const topic = bareJid(recordXml.attrs.topic ?? topicFallback ?? "");
+  const part = recordXml.attrs.part ?? "";
+  const number = Number(recordXml.attrs.number);
+  const received = recordXml.attrs.received ?? "";
+  const side = recordXml.attrs.side;
+  if (!topic.includes("@") || !/^[0-9a-f]{16}$/.test(part) || !Number.isSafeInteger(number) || number < 1 ||
+      !received || Number.isNaN(Date.parse(received)) || (side !== undefined && !/^[0-9a-f]{16}$/.test(side))) {
+    throw new Error("Mail Record mit ungültigen Pflichtangaben.");
+  }
+  if (topicFallback && bareJid(topicFallback) !== topic) throw new Error("Mail Entry und Record nennen verschiedene Topics.");
+  const previous = recordXml.attrs.previous;
+  if (previous !== undefined && decodeBase64(previous).length !== 32) throw new Error("Ungültige Previous-Record-ID.");
+  const dataElement = recordXml.getChild("data", MAIL_NAMESPACE);
+  let data: MailRecordData | undefined;
+  if (dataElement) {
+    const size = Number(dataElement.attrs.size);
+    const digest = decodeBase64(dataElement.attrs.sha256 ?? "");
+    const key = dataElement.attrs.key ?? "";
+    const keyHash = decodeBase64(dataElement.attrs["key-hash"] ?? "");
+    if (!Number.isSafeInteger(size) || size < 1 || digest.length !== 32 || keyHash.length !== 32) {
+      throw new Error("Ungültige Data-Angaben im Mail Record.");
+    }
+    if (key) decodeBase64(key);
+    data = {
+      size,
+      sha256: dataElement.attrs.sha256,
+      key,
+      keyHash: dataElement.attrs["key-hash"],
+      url: dataElement.attrs.url,
+    };
+  }
+  const members = recordXml.getChildren("member", MAIL_NAMESPACE).map((member) => ({
+    jid: bareJid(member.attrs.jid ?? ""),
+    owner: member.attrs.owner === "true",
+    since: member.attrs.since,
+  }));
+  if (members.length === 0 || members.some((member) => !member.jid) || members.filter((member) => member.owner).length > 1) {
+    throw new Error("Ungültige Member-Liste im Mail Record.");
+  }
+  const changes = recordXml.getChildElements().filter((child) => isChange(child));
+  const dataText = element.getChild("data", MAIL_NAMESPACE)?.getText().trim();
+  const commits = element.getChildren("commit", MLS_NAMESPACE);
+  const welcome = element.getChild("welcome", MLS_NAMESPACE) ?? undefined;
+  const topicKeyEl = element.getChild("topic-key", MAIL_NAMESPACE);
+  const fullJws = jws;
+  const id = encodeBase64(await sha256(new TextEncoder().encode(fullJws)));
   return {
-    certificate: keys?.getChildText("certificate", MAIL_NAMESPACE) || undefined,
-    keyBackup: keys?.getChildText("key-backup", MAIL_NAMESPACE) || undefined,
+    topic,
+    record: {
+      id,
+      jws: fullJws,
+      payload,
+      element: recordXml,
+      topic,
+      side,
+      part,
+      number,
+      received,
+      author: recordXml.attrs.author ? bareJid(recordXml.attrs.author) : undefined,
+      identityKey: recordXml.attrs["identity-key"],
+      groupId: recordXml.attrs["group-id"],
+      epoch: recordXml.attrs.epoch ? Number(recordXml.attrs.epoch) : undefined,
+      previous,
+      ended: recordXml.attrs.ended === "true",
+      data,
+      members,
+      change: changes[0],
+      changes,
+    },
+    data: dataText || undefined,
+    commits,
+    welcome,
+    topicKey: topicKeyEl ? {
+      groupId: topicKeyEl.attrs["group-id"] ?? "",
+      epoch: Number(topicKeyEl.attrs.epoch ?? 0),
+      mailKey: topicKeyEl.attrs["mail-key"] ?? "",
+      wrapped: topicKeyEl.getText().trim(),
+    } : undefined,
+    element,
   };
+}
+
+export function validateRecordLetter(entry: MailEntry, letter: MailLetter): void {
+  const record = entry.record;
+  if (record.topic !== letter.topic || record.side !== letter.side ||
+      record.members.map((member) => member.jid).join("\n") !== letter.recipients.join("\n")) {
+    throw new Error("Letter passt nicht zu Topic, Side Thread oder Member-Liste im Record.");
+  }
+  const recordChanges = record.changes;
+  const letterChanges = letter.changes;
+  if (recordChanges.length !== letterChanges.length || recordChanges.some((change, index) => {
+    const other = letterChanges[index];
+    return change.getName() !== other.getName() || change.attrs.jid !== other.attrs.jid ||
+      change.attrs.history !== other.attrs.history;
+  })) {
+    throw new Error("Letter-Änderung passt nicht zum signierten Record.");
+  }
+  if (letter.content && !record.data) throw new Error("Record ohne Data-Angaben für einen Letter.");
+}
+
+export function validateContentAuthor(letter: MailLetter, content: MailContent, author?: string): void {
+  if (!letter.content || content.from !== bareJid(author ?? "") || content.sent !== letter.sent) {
+    throw new Error("Content-Absender oder Sendezeit passt nicht zum Letter/Record.");
+  }
+  if (letter.corrects && !content.edited) throw new Error("Korrektur ohne edited='true'.");
+  if (letter.replyTo && !content.reply) throw new Error("Antwort ohne reply='true'.");
 }
 
 export function validateRecordChain(record: MailRecord, previous?: MailTopicState): void {
@@ -517,107 +789,6 @@ export function validateRecordChain(record: MailRecord, previous?: MailTopicStat
   if (previous.latestReceived && Date.parse(record.received) < Date.parse(previous.latestReceived)) {
     throw new Error("Record-Zeit liegt vor dem vorherigen Record.");
   }
-}
-
-export function validateRecordTransition(
-  entry: MailEntry,
-  letter: MailLetter | undefined,
-  previous?: MailTopicState,
-): void {
-  const record = entry.record;
-  const changes = record.element.getChildElements().filter((child) => isChange(child));
-  const kinds = new Set(changes.map((change) => change.getName()));
-  if (kinds.size > 1) throw new Error("Nur eine Art von Mail-Änderung pro Record.");
-  if (changes.length > 1 && !changes.every((change) => change.getName() === "add")) {
-    throw new Error("Nur mehrere Adds sind als kombinierte Mail-Änderung zulässig.");
-  }
-  const change = changes[0]?.getName();
-  if (!previous) {
-    if (record.number !== 1 || change !== "start" || !letter || record.ended) {
-      throw new Error("Erster Mail Record ist kein Start-Letter.");
-    }
-    if (record.author !== record.members[0]?.jid || (!record.side && !record.members[0]?.owner)) {
-      throw new Error("Start-Autor steht nicht als Owner an erster Stelle.");
-    }
-    validateOwners(record.members, record.side);
-    return;
-  }
-  if (change === "start") throw new Error("Ein vorhandener Thread kann nicht erneut gestartet werden.");
-  if (!letter && change !== "left" && change !== "remove") {
-    throw new Error("Mail-Änderung ohne signierten Letter.");
-  }
-  if (change === "add" && changes.some((element) => element.attrs.history === "none")) {
-    if (record.part === previous.part) throw new Error("history='none' benötigt einen neuen Record-Part.");
-  } else if (record.part !== previous.part) {
-    throw new Error("Nur history='none' darf einen neuen Record-Part beginnen.");
-  }
-  const author = record.author ? previous.members.find((member) => member.jid === record.author) : undefined;
-  if (change !== "left" && !author) throw new Error("Mail-Autor ist kein bisheriges Mitglied.");
-  if ((change === "remove" || change === "owner") && !author?.owner) {
-    throw new Error("Nur der Owner darf diese Mail-Änderung vornehmen.");
-  }
-  const expected = previous.members.map((member) => ({ ...member }));
-  const expectedEnded = change === "end" ? true : change === "reopen" ? false : previous.ended;
-  switch (change) {
-    case undefined:
-      break;
-    case "add": {
-      for (const element of changes) {
-        const jid = bareJid(element.attrs.jid ?? "");
-        const history = element.attrs.history;
-        if (!jid || !["all", "none"].includes(history) || expected.some((member) => member.jid === jid)) {
-          throw new Error("Ungültiges Add in Mail Record.");
-        }
-        expected.push({
-          jid,
-          owner: false,
-          since: history === "none" ? record.part : author?.since,
-        });
-      }
-      break;
-    }
-    case "remove": {
-      const jid = bareJid(changes[0].attrs.jid ?? "");
-      const target = expected.find((member) => member.jid === jid);
-      if (!target || target.owner || jid === record.author) throw new Error("Ungültiges Remove in Mail Record.");
-      expected.splice(expected.indexOf(target), 1);
-      break;
-    }
-    case "owner": {
-      const jid = bareJid(changes[0].attrs.jid ?? "");
-      if (!expected.some((member) => member.jid === jid) || jid === record.author) {
-        throw new Error("Ungültiger Owner-Wechsel in Mail Record.");
-      }
-      for (const member of expected) member.owner = member.jid === jid;
-      break;
-    }
-    case "left": {
-      const jid = bareJid(changes[0].attrs.jid ?? "");
-      const target = expected.find((member) => member.jid === jid);
-      if (!target) throw new Error("Left betrifft kein bisheriges Mitglied.");
-      expected.splice(expected.indexOf(target), 1);
-      if (target.owner && expected.length > 0 && !record.side) expected[0].owner = true;
-      break;
-    }
-    case "end":
-    case "reopen":
-      break;
-    default:
-      throw new Error(`Unbekannte Mail-Änderung ${change}.`);
-  }
-  if (record.ended !== expectedEnded) throw new Error("Ended-Status passt nicht zur Mail-Änderung.");
-  if (expected.length !== record.members.length || expected.some((member, index) => {
-    const actual = record.members[index];
-    return member.jid !== actual.jid || member.owner !== actual.owner || member.since !== actual.since;
-  })) {
-    throw new Error("Member- oder Owner-Liste folgt nicht aus der Mail-Änderung.");
-  }
-  validateOwners(record.members, record.side);
-}
-
-function validateOwners(members: MailMember[], side?: string): void {
-  const owners = members.filter((member) => member.owner).length;
-  if (side ? owners !== 0 : owners !== 1) throw new Error("Ungültige Owner-Anzahl im Mail Record.");
 }
 
 function validateChange(change: Element): Element {

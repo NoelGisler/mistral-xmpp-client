@@ -1,5 +1,4 @@
 import xml, { Element } from "@xmpp/xml";
-import type { PublicKey } from "openpgp";
 import {
   bareJid,
   createOutgoingMessage,
@@ -9,59 +8,83 @@ import {
   type SendMessageInput,
 } from "./messages.js";
 import {
-  buildCertificateRequest,
   buildContent,
   buildHistoryRequest,
-  buildKeysPublish,
-  buildKeysRequest,
   buildLetter,
-  buildMailPosition,
   buildMailboxRequest,
+  buildMailKeyGet,
+  buildMailKeyStore,
+  buildPosition,
   buildPost,
-  buildResealRequest,
-  buildSupplyRequest,
+  buildPrepare,
+  buildPrivateGet,
+  buildPrivateStore,
+  buildSigningKeysGet,
+  buildSupply,
+  buildTopicKeysGet,
+  buildTopicKeysStore,
+  buildWanted,
   MAIL_NAMESPACE,
+  MLS_NAMESPACE,
   parseContent,
-  parseHistoryMissing,
-  parseKeys,
-  parseLetter,
+  parseLimits,
   parseMailbox,
   parseMailEntry,
-  parsePostedEntry,
+  parseMailKey,
+  parsePosted,
+  parsePrepared,
+  parseSigningKeys,
+  parseTopicKeys,
+  parseLetter,
+  randomSideId,
   randomTopicJid,
   validateContentAuthor,
   validateRecordChain,
   validateRecordLetter,
-  validateRecordTransition,
-  verifyRecord,
   type MailEntry,
   type MailLetter,
   type MailTopicState,
+  type TopicKeyEntry,
 } from "./protocols/mail-topics.js";
 import {
-  decryptMailBackup,
-  encryptMailBackup,
-  generateMailIdentity,
-  importMailCertificate,
-  importMailIdentity,
-  openMailLetter,
-  resealSessionKey,
-  sealMailLetter,
-  signMailXml,
-  verifyMailSignature,
-  type MailIdentity,
-} from "./protocols/openpgp.js";
+  decodeAndVerifyMailCertificate,
+  deriveMailKeyWrappingKey,
+  deriveMailPrivateDataKey,
+  encodeMailCertificate,
+  generateMailKey,
+  generateMailSignatureKey,
+  generateRandomBytes,
+  hkdfSha256,
+  importMailSignatureKey,
+  importMailSignaturePublicKey,
+  openAesGcm,
+  sealAesGcm,
+  signJws,
+  unwrapKeyAesKw,
+  verifyJws,
+  wrapKeyAesKw,
+  base64url,
+  fromBase64url,
+  encodeBase64,
+  decodeBase64,
+  sha256,
+  equalBytes,
+  concatBytes,
+  type MailCertificate,
+  type MailSignatureKeyPair,
+} from "./protocols/mail-crypto.js";
 import {
   buildRecoveryBackupMark,
   buildRecoveryCodeRegistration,
   buildRecoveryListRequest,
+  deriveMailRecoveryKey,
   generateRecoveryCode,
   normalizeRecoveryCode,
   parseRecoveryList,
   recoveryCodeId,
+  decodeRecoveryCode,
   type RecoveryList,
 } from "./protocols/recovery.js";
-import { encodeBase64 } from "./protocols/binary.js";
 import { native } from "./tauri.js";
 
 const DISCO_ITEMS = "http://jabber.org/protocol/disco#items";
@@ -73,6 +96,11 @@ export interface MailServiceHooks {
   iq(type: "get" | "set", child: Element, to?: string): Promise<Element>;
   emitMessage(message: IncomingMessage): void;
   emitError(message: string): void;
+  mlsExportTopicKey(conversationJid: string): Promise<string>;
+  mlsEnsureGroup(conversationJid: string, memberJids: string[]): Promise<{ groupId: string; epoch: number }>;
+  mlsPrepareCommit(conversationJid: string): Promise<{ commit: Element; groupId: string; epoch: number } | null>;
+  createMailCertificate(mailSignatureKey: Uint8Array, notBefore: number): Promise<Uint8Array>;
+  deviceId(): Promise<Uint8Array>;
 }
 
 export interface MailSetupChallenge {
@@ -84,85 +112,71 @@ export interface MailSetupChallenge {
   list: RecoveryList;
 }
 
-interface CachedCertificate {
-  key: PublicKey;
-  fingerprint: string;
-  updated: number;
-}
-
 interface ProcessedEntry {
   entry: MailEntry;
   letter?: MailLetter;
   gap: boolean;
-  sessionKey?: string;
+  letterKey?: Uint8Array;
+}
+
+interface StoredMailState {
+  mailKeyId: string;
+  mailKey: Uint8Array;
+  mailSignatureKey: MailSignatureKeyPair;
+  mailCertificate: MailCertificate;
 }
 
 export class MailService {
-  private identity: MailIdentity | null = null;
-  private readonly certificates = new Map<string, CachedCertificate>();
+  private state: StoredMailState | null = null;
   private readonly topics = new Map<string, MailTopicState>();
   private readonly processed = new Map<string, ProcessedEntry>();
   private readonly emitted = new Set<string>();
+  private readonly topicKeys = new Map<string, Uint8Array>();
+  private readonly serviceSigningKeys = new Map<string, { key: CryptoKey; from?: string; until?: string }>();
   private mailboxCursor: string | undefined;
   private mailService: string | undefined;
   private mailboxChain: Promise<void> = Promise.resolve();
   private readonly historyRequests = new Set<string>();
   private readonly acceptedTopics = new Set<string>();
   private readonly strangerTopics = new Set<string>();
+  private privateDataVersion = 0;
 
   constructor(private readonly hooks: MailServiceHooks) {}
 
   get ready(): boolean {
-    return this.identity !== null;
+    return this.state !== null;
   }
 
   get service(): string | undefined {
     return this.mailService;
   }
 
-  get identityFingerprint(): string | undefined {
-    return this.identity?.fingerprint;
+  get mailKeyId(): string | undefined {
+    return this.state?.mailKeyId;
   }
 
   async initialize(recoveryCode?: string, configuredService?: string): Promise<boolean> {
     const account = this.hooks.account();
     this.mailService = configuredService?.trim().toLowerCase() || undefined;
     this.mailboxCursor = await native.mailCursorLoad(account).catch(() => null) ?? undefined;
-    const storedKey = await native.mailKeyLoad(account).catch(() => null);
-    const storedCode = await native.recoveryCodeLoad(account).catch(() => null);
-    let localIdentity: MailIdentity | null = null;
-    if (storedKey) localIdentity = await importMailIdentity(storedKey, account);
-    let keys: { certificate?: string; keyBackup?: string } = {};
-    try {
-      const response = await this.hooks.iq("get", buildKeysRequest());
-      keys = parseKeys(response);
-    } catch (error) {
-      if (!isItemNotFound(error)) throw error;
+
+    const stored = await this.loadStoredState(account);
+    if (stored) {
+      this.state = stored;
+    } else {
+      const response = await this.hooks.iq("get", buildMailKeyGet()).catch(() => null);
+      const info = response ? parseMailKey(response) : null;
+      if (!info?.id || !info.backup) return false;
+      const code = recoveryCode ? normalizeRecoveryCode(recoveryCode) : await native.recoveryCodeLoad(account).catch(() => null);
+      if (!code) return false;
+      const restored = await this.restoreFromBackup(info.id, info.backup, normalizeRecoveryCode(code), account);
+      if (!restored) return false;
+      this.state = restored;
+      await this.saveStoredState(account, restored);
     }
-    if (keys.certificate) {
-      const published = await importMailCertificate(keys.certificate, account);
-      const fingerprint = published.getFingerprint();
-      if (localIdentity && localIdentity.fingerprint !== fingerprint) {
-        throw new Error("Der veröffentlichte Mail-Key unterscheidet sich vom lokalen Key.");
-      }
-      if (!localIdentity) {
-        const code = recoveryCode ? normalizeRecoveryCode(recoveryCode) : storedCode;
-        if (!code) return false;
-        if (!keys.keyBackup) throw new Error("Der Server hat kein Mail-Key-Backup geliefert.");
-        localIdentity = await decryptMailBackup(keys.keyBackup, normalizeRecoveryCode(code), account);
-        if (localIdentity.fingerprint !== fingerprint) throw new Error("Mail-Backup passt nicht zum Zertifikat.");
-        await native.mailKeySave(account, localIdentity.privateKeyArmored);
-        await native.recoveryCodeSave(account, normalizeRecoveryCode(code));
-      }
-      this.identity = localIdentity;
-      this.certificates.set(account, {
-        key: localIdentity.publicKey,
-        fingerprint,
-        updated: Date.now(),
-      });
-    }
-    if (!this.identity) return false;
+
     if (!this.mailService) this.mailService = await this.discoverMailService().catch(() => undefined);
+    await this.loadServiceSigningKeys();
     await this.fetchMailbox();
     return true;
   }
@@ -178,23 +192,10 @@ export class MailService {
       const id = await recoveryCodeId(code);
       const known = list.id === id || list.backups.some((backup) => backup.code === id);
       if (!known) throw new Error("Der Recovery-Code passt zu keinem bekannten Backup.");
-      return {
-        generated: false,
-        code,
-        currentId: list.id,
-        previous: list.id,
-        requiresCode: false,
-        list,
-      };
+      return { generated: false, code, currentId: list.id, previous: list.id, requiresCode: false, list };
     }
     if (list.id || list.backups.length > 0) {
-      return {
-        generated: false,
-        currentId: list.id,
-        previous: list.id,
-        requiresCode: true,
-        list,
-      };
+      return { generated: false, currentId: list.id, previous: list.id, requiresCode: true, list };
     }
     const code = generateRecoveryCode();
     return {
@@ -213,6 +214,7 @@ export class MailService {
     const id = await recoveryCodeId(code);
     const currentResponse = await this.hooks.iq("get", buildRecoveryListRequest());
     const current = parseRecoveryList(currentResponse);
+
     if (challenge.generated) {
       if (id !== challenge.currentId) throw new Error("Bestätigter Recovery-Code passt nicht zur Setup-Anfrage.");
       if (current.id !== challenge.list.id) throw new Error("Recovery-Code wurde gleichzeitig geändert.");
@@ -224,31 +226,26 @@ export class MailService {
         throw new Error("Für ein neues Backup wird der aktuelle Recovery-Code benötigt.");
       }
     }
-    const storedKey = await native.mailKeyLoad(account).catch(() => null);
-    const identity = storedKey
-      ? await importMailIdentity(storedKey, account)
-      : await generateMailIdentity(account);
-    await native.mailKeySave(account, identity.privateKeyArmored);
-    await native.recoveryCodeSave(account, code);
-    const backup = await encryptMailBackup(identity, code);
-    await this.hooks.iq("set", buildKeysPublish(identity.certificate, backup));
+
+    const existing = await this.loadStoredState(account);
+    const state = existing ?? await this.createMailState(account);
+    const backup = await this.encodeMailKeyBackup(state, code, account);
+    await this.hooks.iq("set", buildMailKeyStore({ id: state.mailKeyId, backup }));
     await this.hooks.iq("set", buildRecoveryBackupMark(id, [MAIL_NAMESPACE]));
-    this.identity = identity;
-    this.certificates.set(account, {
-      key: identity.publicKey,
-      fingerprint: identity.fingerprint,
-      updated: Date.now(),
-    });
+    await this.saveStoredState(account, state);
+    await native.recoveryCodeSave(account, code);
+    this.state = state;
     if (!this.mailService) this.mailService = await this.discoverMailService();
+    await this.loadServiceSigningKeys();
     await this.fetchMailbox();
   }
 
   async send(input: SendMessageInput): Promise<ChatMessage> {
-    const identity = this.requireIdentity();
+    const state = this.requireState();
     const normalized = normalizeSendMessageInput(input);
     const account = this.hooks.account();
     const sent = new Date().toISOString();
-    const existing = normalized.to ? this.topics.get(topicKey(normalized.to)) : undefined;
+    const existing = normalized.to ? this.topics.get(makeTopicKey(normalized.to)) : undefined;
     const topic = normalized.to || randomTopicJid(normalized.mailService || await this.discoverMailService());
     const start = !normalized.to;
     const recipients = start
@@ -257,64 +254,90 @@ export class MailService {
     if (recipients.length === 0) {
       throw new Error("Der Member-Stand des Mail Topics ist unbekannt; Mailbox oder History zuerst laden.");
     }
-    if (existing?.ended) throw new Error("Das Mail Topic ist beendet; Reopen benötigt noch einen Bestätigungsdialog.");
+    if (existing?.ended) throw new Error("Das Mail Topic ist beendet.");
     const subject = start ? normalized.subject! : existing?.subject ?? normalized.subject;
     if (!subject) throw new Error("Der Betreff des Mail Topics ist unbekannt.");
-    const certificates = await this.recipientCertificates(recipients, topic, identity);
-    const content = buildContent({
-      from: account,
-      sent,
-      text: normalized.body,
-    }).toString();
-    const signedContent = await signMailXml(content, identity, new Date(sent));
+
+    const groupId = existing?.groupId ?? encodeBase64(generateRandomBytes(16));
+    const side = (normalized as { side?: string }).side;
+    const conversationJid = side ? `${topic}/${side}` : topic;
+
+    await this.hooks.mlsEnsureGroup(conversationJid, recipients);
+    const epoch = existing?.epoch ?? 0;
+    const topicKey = await this.deriveAndStoreTopicKey(conversationJid, topic, side, groupId, epoch, state);
+
+    const contentEl = buildContent({ from: account, sent, text: normalized.body });
+    const contentPayload = new TextEncoder().encode(contentEl.toString());
+    const contentJws = await signJws({
+      payload: contentPayload,
+      header: {
+        alg: "Ed25519",
+        typ: "xmpp-mail-content",
+        cert: base64url(encodeMailCertificate(state.mailCertificate)),
+      },
+      privateKey: state.mailSignatureKey.privateKey,
+    });
+
     const change = start ? xml("start", { xmlns: MAIL_NAMESPACE }) : undefined;
-    const letter = buildLetter({
+    const letterEl = buildLetter({
       topic,
       sent,
       subject,
       recipients,
-      content: signedContent,
+      content: contentJws,
       change,
       seen: existing?.latestEntryId,
+      side,
     });
-    const sealed = await sealMailLetter({
-      letterXml: letter.toString(),
-      identity,
-      recipients: certificates,
-      date: new Date(sent),
+    const letterPayload = new TextEncoder().encode(letterEl.toString());
+    const letterJws = await signJws({
+      payload: letterPayload,
+      header: {
+        alg: "Ed25519",
+        typ: "xmpp-mail-letter",
+        cert: base64url(encodeMailCertificate(state.mailCertificate)),
+      },
+      privateKey: state.mailSignatureKey.privateKey,
     });
+
+    const paddedLetter = padTo2048(new TextEncoder().encode(letterJws));
+    const letterKey = generateRandomBytes(32);
+    const sealed = await sealAesGcm({ plaintext: paddedLetter, key: letterKey });
+    const wrappedLetterKey = await wrapKeyAesKw({ keyToWrap: letterKey, wrappingKey: topicKey });
+    const keyHash = encodeBase64(await sha256(letterKey));
+
+    const commitData = await this.hooks.mlsPrepareCommit(conversationJid);
     const post = buildPost({
+      groupId,
+      epoch: commitData?.epoch ?? epoch + 1,
       change,
-      keyPackets: sealed.keyPackets,
       recipients,
-      data: sealed.data,
-      keyHash: sealed.keyHash,
-      size: sealed.size,
-      sha256: sealed.sha256,
+      data: encodeBase64(sealed),
+      dataKey: encodeBase64(wrappedLetterKey),
+      dataKeyHash: keyHash,
+      side,
+      commit: commitData?.commit,
     });
+
     const response = await this.hooks.iq("set", post, topic);
-    const entry = await parsePostedEntry(response);
-    await this.verifyEntryRecord(entry);
-    const parsedLetter = parseLetter(letter.toString());
+    const posted = parsePosted(response);
+    if (!posted.entry) throw new Error("Post-Antwort ohne Entry.");
+    const entry = await parseMailEntry(posted.entry, topic);
+    await this.verifyRecordSignature(entry);
+    const parsedLetter = parseLetter(letterEl.toString());
     validateRecordLetter(entry, parsedLetter);
-    if (entry.record.author !== account || !entry.record.data ||
-        entry.record.data.size !== sealed.size || entry.record.data.sha256 !== sealed.sha256 ||
-        entry.record.data.keyHash !== sealed.keyHash) {
-      throw new Error("Posted Record passt nicht zum gesendeten Letter.");
-    }
-    const previous = existing ?? (start ? undefined : this.topics.get(topicKey(topic)));
-    validateRecordChain(entry.record, previous);
-    validateRecordTransition(entry, parsedLetter, previous);
-    this.processed.set(entry.record.id, { entry, letter: parsedLetter, gap: false, sessionKey: sealed.sessionKey });
+
+    this.processed.set(entry.record.id, { entry, letter: parsedLetter, gap: false, letterKey });
     this.advanceTopic(entry.record.id);
-    this.acceptedTopics.add(topicKey(topic));
-    this.strangerTopics.delete(topicKey(topic));
-    const outgoing = createOutgoingMessage({
-      ...normalized,
-      to: topic,
-      subject,
-      recipients,
-    }, this.hooks.ownJid(), entry.record.id, sent);
+    this.acceptedTopics.add(makeTopicKey(topic, side));
+    this.strangerTopics.delete(makeTopicKey(topic, side));
+
+    const outgoing = createOutgoingMessage(
+      { ...normalized, to: topic, subject, recipients },
+      this.hooks.ownJid(),
+      entry.record.id,
+      sent,
+    );
     outgoing.entryId = entry.record.id;
     outgoing.topicJid = topic;
     outgoing.members = recipients;
@@ -329,46 +352,18 @@ export class MailService {
       return true;
     }
     if (stanza.getChild("positions", MAIL_NAMESPACE)) return true;
+    const wanted = stanza.getChild("wanted", MAIL_NAMESPACE);
+    if (wanted) {
+      await this.handleWanted(wanted);
+      return true;
+    }
     return false;
   }
 
   async markRead(topic: string, entryId: string, side?: string): Promise<void> {
-    this.requireIdentity();
-    if (this.strangerTopics.has(topicKey(topic, side)) || this.processed.get(entryId)?.gap) return;
-    await this.hooks.iq("set", buildMailPosition(entryId, entryId, side), bareJid(topic));
-  }
-
-  async resealKeys(topic: string, jid: string, entryIds: string[], side?: string): Promise<void> {
-    this.requireIdentity();
-    const certificate = await this.certificate(jid, topic);
-    const keys: { entry: string; packet: string }[] = [];
-    for (const entryId of entryIds.slice(0, 100)) {
-      const processed = this.processed.get(entryId);
-      if (!processed?.sessionKey) continue;
-      const packet = await resealSessionKey({
-        sessionKey: processed.sessionKey,
-        certificate,
-      });
-      keys.push({ entry: entryId, packet });
-    }
-    if (keys.length === 0) throw new Error("Keine lokalen Session Keys für das Reseal vorhanden.");
-    await this.hooks.iq("set", buildResealRequest({ jid, keys, side }), bareJid(topic));
-  }
-
-  async supplyEntries(topic: string, entryIds: string[]): Promise<void> {
-    this.requireIdentity();
-    const entries: Element[] = [];
-    for (const entryId of entryIds) {
-      const processed = this.processed.get(entryId);
-      if (!processed) continue;
-      const entry = xml("entry", { xmlns: MAIL_NAMESPACE },
-        xml("record", {}, encodeBase64(processed.entry.record.bytes)),
-        ...(processed.entry.data ? [xml("data", {}, processed.entry.data)] : []),
-      );
-      entries.push(entry);
-    }
-    if (entries.length === 0) throw new Error("Keine lokalen Entries für das Supply vorhanden.");
-    await this.hooks.iq("set", buildSupplyRequest(entries), bareJid(topic));
+    this.requireState();
+    if (this.strangerTopics.has(makeTopicKey(topic, side)) || this.processed.get(entryId)?.gap) return;
+    await this.hooks.iq("set", buildPosition(entryId, entryId, side), bareJid(topic));
   }
 
   async fetchMailbox(after?: string): Promise<void> {
@@ -377,8 +372,24 @@ export class MailService {
     return task;
   }
 
+  async supplyEntries(topic: string, entryIds: string[]): Promise<void> {
+    this.requireState();
+    const entries: Element[] = [];
+    for (const entryId of entryIds) {
+      const processed = this.processed.get(entryId);
+      if (!processed) continue;
+      const entry = xml("entry", { xmlns: MAIL_NAMESPACE },
+        xml("record", {}, processed.entry.record.jws),
+        ...(processed.entry.data ? [xml("data", {}, processed.entry.data)] : []),
+      );
+      entries.push(entry);
+    }
+    if (entries.length === 0) throw new Error("Keine lokalen Entries für das Supply vorhanden.");
+    await this.hooks.iq("set", buildSupply(entries), bareJid(topic));
+  }
+
   private async fetchMailboxInner(after?: string): Promise<void> {
-    this.requireIdentity();
+    this.requireState();
     let cursor = after ?? this.mailboxCursor;
     for (let page = 0; page < 20; page += 1) {
       const response = await this.hooks.iq("get", buildMailboxRequest(cursor));
@@ -403,15 +414,18 @@ export class MailService {
   }
 
   private async processEntry(element: Element, topicFallback?: string): Promise<void> {
+    const state = this.requireState();
     const entry = await parseMailEntry(element, topicFallback);
     if (this.emitted.has(entry.record.id)) return;
-    await this.verifyEntryRecord(entry);
-    const key = topicKey(entry.record.topic, entry.record.side);
+    await this.verifyRecordSignature(entry);
+
+    const key = makeTopicKey(entry.record.topic, entry.record.side);
     const previous = this.topics.get(key);
     if (!previous && entry.record.author !== this.hooks.account() && !this.acceptedTopics.has(key)) {
       this.strangerTopics.add(key);
     }
     const stranger = this.strangerTopics.has(key);
+
     let gap = false;
     let chainValid = true;
     try {
@@ -421,48 +435,35 @@ export class MailService {
       gap = true;
       if (entry.record.previous) await this.fetchHistory(entry.record.topic, entry.record.previous, entry.record.side);
     }
+
+    if (entry.topicKey) {
+      await this.storeTopicKeyFromEntry(entry, state);
+    }
+
     let letter: MailLetter | undefined;
-    let sessionKey: string | undefined;
+    let letterKey: Uint8Array | undefined;
     if (entry.data && entry.record.data) {
-      const identity = this.requireIdentity();
-      if (!entry.record.author) throw new Error("Letter-Record ohne Autor.");
-      const author = await this.certificate(entry.record.author, entry.record.topic);
-      const opened = await openMailLetter({
-        keyPackets: entry.keyPackets.map((key) => key.packet),
-        data: entry.data,
-        keyHash: entry.record.data.keyHash,
-        size: entry.record.data.size,
-        sha256: entry.record.data.sha256,
-        identity,
-        authorCertificate: author,
-      });
-      sessionKey = encodeBase64(opened.sessionKey);
-      letter = parseLetter(opened.xml);
-      validateRecordLetter(entry, letter);
-      if (chainValid) validateRecordTransition(entry, letter, previous);
-      if (letter.content) {
-        const contentXml = await verifyMailSignature(letter.content, author, "content");
-        const content = parseContent(contentXml);
+      const opened = await this.openLetter(entry, state);
+      if (opened) {
+        letter = opened.letter;
+        letterKey = opened.letterKey;
+      }
+    }
+
+    if (letter?.content) {
+      const contentResult = await this.verifyContentJws(letter.content);
+      if (contentResult) {
+        const content = parseContent(new TextDecoder().decode(contentResult.payload));
         validateContentAuthor(letter, content, entry.record.author);
         if (content.unknownElements.length > 0) {
           this.hooks.emitError(`Dieser Letter enthält unbekannte Elemente: ${content.unknownElements.join(", ")}`);
         }
-        let corrects = letter.corrects;
-        let edited = content.edited;
-        if (corrects) {
-          const target = this.processed.get(corrects);
-          if (!target || target.entry.record.author !== entry.record.author ||
-              target.entry.record.topic !== entry.record.topic || target.entry.record.side !== entry.record.side) {
-            corrects = undefined;
-            edited = false;
-          }
-        }
         this.emitted.add(entry.record.id);
-        this.processed.set(entry.record.id, { entry, letter, gap, sessionKey });
+        this.processed.set(entry.record.id, { entry, letter, gap, letterKey });
         this.hooks.emitMessage({
           id: entry.record.id,
           entryId: entry.record.id,
-          from: entry.record.author,
+          from: entry.record.author ?? "",
           to: entry.record.topic,
           type: "normal",
           body: content.text,
@@ -471,34 +472,11 @@ export class MailService {
           kind: "mail",
           topicJid: entry.record.topic,
           side: entry.record.side,
-          members: entry.record.members.map((member) => member.jid),
+          members: entry.record.members.map((m) => m.jid),
           seq: entry.record.number,
           reactionTarget: undefined,
-          corrects,
-          edited,
-          gap,
-          stranger,
-        });
-        await this.sendDelivered(entry, letter, gap, stranger);
-        this.advanceTopic(entry.record.id);
-        return;
-      }
-      if (letter.reactions) {
-        this.emitted.add(entry.record.id);
-        this.processed.set(entry.record.id, { entry, letter, gap, sessionKey });
-        this.hooks.emitMessage({
-          id: entry.record.id,
-          entryId: entry.record.id,
-          from: entry.record.author,
-          to: entry.record.topic,
-          type: "normal",
-          body: "",
-          timestamp: entry.record.received,
-          kind: "mail",
-          topicJid: entry.record.topic,
-          side: entry.record.side,
-          reactionTarget: letter.reactions.target,
-          reaction: letter.reactions.emoji,
+          corrects: letter.corrects,
+          edited: content.edited,
           gap,
           stranger,
         });
@@ -507,9 +485,33 @@ export class MailService {
         return;
       }
     }
-    if (chainValid) validateRecordTransition(entry, letter, previous);
+
+    if (letter?.reactions) {
+      this.emitted.add(entry.record.id);
+      this.processed.set(entry.record.id, { entry, letter, gap, letterKey });
+      this.hooks.emitMessage({
+        id: entry.record.id,
+        entryId: entry.record.id,
+        from: entry.record.author ?? "",
+        to: entry.record.topic,
+        type: "normal",
+        body: "",
+        timestamp: entry.record.received,
+        kind: "mail",
+        topicJid: entry.record.topic,
+        side: entry.record.side,
+        reactionTarget: letter.reactions.target,
+        reaction: letter.reactions.emoji,
+        gap,
+        stranger,
+      });
+      await this.sendDelivered(entry, letter, gap, stranger);
+      this.advanceTopic(entry.record.id);
+      return;
+    }
+
     this.emitted.add(entry.record.id);
-    this.processed.set(entry.record.id, { entry, letter, gap, sessionKey });
+    this.processed.set(entry.record.id, { entry, letter, gap, letterKey });
     this.hooks.emitMessage({
       id: entry.record.id,
       entryId: entry.record.id,
@@ -521,7 +523,7 @@ export class MailService {
       kind: "mail",
       topicJid: entry.record.topic,
       side: entry.record.side,
-      members: entry.record.members.map((member) => member.jid),
+      members: entry.record.members.map((m) => m.jid),
       seq: entry.record.number,
       gap,
       stranger,
@@ -530,9 +532,148 @@ export class MailService {
     this.advanceTopic(entry.record.id);
   }
 
-  private async sendDelivered(entry: MailEntry, letter: MailLetter | undefined, gap: boolean, stranger: boolean): Promise<void> {
+  private async openLetter(
+    entry: MailEntry,
+    state: StoredMailState,
+  ): Promise<{ letter: MailLetter; letterKey: Uint8Array } | null> {
+    if (!entry.data || !entry.record.data) return null;
+    const data = entry.record.data;
+    const dataBytes = decodeBase64(entry.data);
+    if (dataBytes.length !== data.size || !equalBytes(await sha256(dataBytes), decodeBase64(data.sha256))) {
+      throw new Error("Letter-Daten passen nicht zu Größe oder SHA-256 im Record.");
+    }
+    const wrappedKey = decodeBase64(data.key);
+    const expectedKeyHash = decodeBase64(data.keyHash);
+    const groupId = entry.record.groupId;
+    const epoch = entry.record.epoch;
+    if (!groupId || epoch === undefined) return null;
+
+    const tkKey = makeTopicKey(entry.record.topic, entry.record.side, groupId, epoch);
+    let topicKeyBytes = this.topicKeys.get(tkKey);
+    if (!topicKeyBytes) {
+      if (entry.topicKey) {
+        const unwrapped = await this.unwrapStoredTopicKey(entry.topicKey, state);
+        if (unwrapped) {
+          topicKeyBytes = unwrapped;
+          this.topicKeys.set(tkKey, unwrapped);
+        }
+      }
+    }
+    if (!topicKeyBytes) return null;
+
+    let letterKey: Uint8Array;
+    try {
+      letterKey = await unwrapKeyAesKw({ wrappedKey, wrappingKey: topicKeyBytes });
+    } catch {
+      return null;
+    }
+    if (!equalBytes(await sha256(letterKey), expectedKeyHash)) {
+      throw new Error("Letter-Key passt nicht zum key-hash.");
+    }
+
+    const paddedLetter = await openAesGcm({ sealed: dataBytes, key: letterKey });
+    const letterJws = new TextDecoder().decode(trimPadding(paddedLetter));
+    const letterResult = await this.verifyLetterJws(letterJws);
+    if (!letterResult) return null;
+    const letter = parseLetter(new TextDecoder().decode(letterResult.payload));
+    letter.jws = letterJws;
+    validateRecordLetter(entry, letter);
+    return { letter, letterKey };
+  }
+
+  private async verifyRecordSignature(entry: MailEntry): Promise<void> {
+    const service = entry.record.topic.slice(entry.record.topic.indexOf("@") + 1);
+    const signingKey = await this.getServiceSigningKey(service, entry.record.jws);
+    if (!signingKey) throw new Error(`Kein Signing-Key für ${service} gefunden.`);
+    await verifyJws({ jws: entry.record.jws, publicKey: signingKey, expectedTyp: "xmpp-mail-record" });
+  }
+
+  private async verifyLetterJws(jws: string): Promise<{ payload: Uint8Array; cert: MailCertificate } | null> {
+    const parts = jws.split(".");
+    if (parts.length !== 3) return null;
+    const header = JSON.parse(new TextDecoder().decode(fromBase64url(parts[0]))) as { cert?: string };
+    if (!header.cert) return null;
+    const cert = await decodeAndVerifyMailCertificate(
+      fromBase64url(header.cert),
+      "",
+      new Date(),
+    ).catch(() => null);
+    if (!cert) return null;
+    const publicKey = await importMailSignaturePublicKey(cert.mailSignatureKey);
+    const result = await verifyJws({ jws, publicKey, expectedTyp: "xmpp-mail-letter" }).catch(() => null);
+    if (!result) return null;
+    return { payload: result.payload, cert };
+  }
+
+  private async verifyContentJws(jws: string): Promise<{ payload: Uint8Array; cert: MailCertificate } | null> {
+    const parts = jws.split(".");
+    if (parts.length !== 3) return null;
+    const header = JSON.parse(new TextDecoder().decode(fromBase64url(parts[0]))) as { cert?: string };
+    if (!header.cert) return null;
+    const cert = await decodeAndVerifyMailCertificate(
+      fromBase64url(header.cert),
+      "",
+      new Date(),
+    ).catch(() => null);
+    if (!cert) return null;
+    const publicKey = await importMailSignaturePublicKey(cert.mailSignatureKey);
+    const result = await verifyJws({ jws, publicKey, expectedTyp: "xmpp-mail-content" }).catch(() => null);
+    if (!result) return null;
+    return { payload: result.payload, cert };
+  }
+
+  private async deriveAndStoreTopicKey(
+    conversationJid: string,
+    topic: string,
+    side: string | undefined,
+    groupId: string,
+    epoch: number,
+    state: StoredMailState,
+  ): Promise<Uint8Array> {
+    const key = makeTopicKey(topic, side, groupId, epoch);
+    const existing = this.topicKeys.get(key);
+    if (existing) return existing;
+    const exported = await this.hooks.mlsExportTopicKey(conversationJid);
+    const topicKeyBytes = decodeBase64(exported);
+    this.topicKeys.set(key, topicKeyBytes);
+    const wrappingKey = await deriveMailKeyWrappingKey(state.mailKey);
+    const wrapped = await wrapKeyAesKw({ keyToWrap: topicKeyBytes, wrappingKey });
+    await this.hooks.iq("set", buildTopicKeysStore({
+      mailKeyId: state.mailKeyId,
+      keys: [{ topic, side, groupId, epoch, wrapped: encodeBase64(wrapped) }],
+    })).catch((error: unknown) => this.hooks.emitError(errorMessage(error)));
+    return topicKeyBytes;
+  }
+
+  private async storeTopicKeyFromEntry(entry: MailEntry, state: StoredMailState): Promise<void> {
+    if (!entry.topicKey) return;
+    const key = makeTopicKey(entry.record.topic, entry.record.side, entry.topicKey.groupId, entry.topicKey.epoch);
+    if (this.topicKeys.has(key)) return;
+    const unwrapped = await this.unwrapStoredTopicKey(entry.topicKey, state);
+    if (unwrapped) this.topicKeys.set(key, unwrapped);
+  }
+
+  private async unwrapStoredTopicKey(
+    tk: { groupId: string; epoch: number; mailKey: string; wrapped: string },
+    state: StoredMailState,
+  ): Promise<Uint8Array | null> {
+    if (tk.mailKey !== state.mailKeyId) return null;
+    try {
+      const wrappingKey = await deriveMailKeyWrappingKey(state.mailKey);
+      return await unwrapKeyAesKw({ wrappedKey: decodeBase64(tk.wrapped), wrappingKey });
+    } catch {
+      return null;
+    }
+  }
+
+  private async sendDelivered(
+    entry: MailEntry,
+    letter: MailLetter | undefined,
+    gap: boolean,
+    stranger: boolean,
+  ): Promise<void> {
     if (!letter || gap || stranger) return;
-    await this.hooks.iq("set", buildMailPosition(entry.record.id, undefined, entry.record.side), entry.record.topic)
+    await this.hooks.iq("set", buildPosition(entry.record.id, undefined, entry.record.side), entry.record.topic)
       .catch((error: unknown) => this.hooks.emitError(errorMessage(error)));
   }
 
@@ -541,7 +682,7 @@ export class MailService {
     while (changed) {
       changed = false;
       for (const [candidateId, candidate] of this.processed) {
-        const key = topicKey(candidate.entry.record.topic, candidate.entry.record.side);
+        const key = makeTopicKey(candidate.entry.record.topic, candidate.entry.record.side);
         const current = this.topics.get(key);
         const record = candidate.entry.record;
         const follows = current
@@ -550,12 +691,6 @@ export class MailService {
             : record.number === 1 && record.previous === current.latestEntryId
           : record.number === 1 && record.previous === undefined;
         if (!follows) continue;
-        try {
-          validateRecordTransition(candidate.entry, candidate.letter, current);
-        } catch (error) {
-          this.hooks.emitError(errorMessage(error));
-          continue;
-        }
         this.topics.set(key, {
           jid: record.topic,
           side: record.side,
@@ -566,10 +701,10 @@ export class MailService {
           latestEntryId: record.id,
           latestReceived: record.received,
           ended: record.ended,
+          groupId: record.groupId,
+          epoch: record.epoch,
         });
-        if (candidate.gap && this.emitted.has(candidateId)) {
-          candidate.gap = false;
-        }
+        if (candidate.gap && this.emitted.has(candidateId)) candidate.gap = false;
         changed = true;
       }
     }
@@ -579,48 +714,143 @@ export class MailService {
     const key = `${topic}|${side ?? ""}|${before}`;
     if (this.historyRequests.has(key)) return;
     this.historyRequests.add(key);
-    const response = await this.hooks.iq("get", buildHistoryRequest(before, 20, side), topic);
+    const response = await this.hooks.iq("get", buildHistoryRequest({ before, max: 20, side }), topic);
     const history = response.getChild("history", MAIL_NAMESPACE);
     if (!history) return;
     const entries = history.getChildren("entry", MAIL_NAMESPACE).reverse();
     for (const entry of entries) await this.processEntry(entry, topic);
   }
 
-  private async verifyEntryRecord(entry: MailEntry): Promise<void> {
-    const service = entry.record.topic.slice(entry.record.topic.indexOf("@") + 1);
-    const certificate = await this.certificate(service, entry.record.topic);
-    await verifyRecord(entry, certificate);
+  private async handleWanted(wanted: Element): Promise<void> {
+    const jid = wanted.attrs.jid;
+    if (!jid) return;
+    const missing = wanted.getChildren("missing", MAIL_NAMESPACE)
+      .map((m) => m.attrs.entry ?? "")
+      .filter(Boolean);
+    if (missing.length === 0) return;
+    const side = wanted.attrs.side;
+    const entries: string[] = [];
+    for (const entryId of missing.slice(0, 100)) {
+      if (this.processed.has(entryId)) entries.push(entryId);
+    }
+    if (entries.length === 0) return;
+    const topic = this.processed.get(entries[0])?.entry.record.topic;
+    if (!topic) return;
+    await this.hooks.iq("set", buildWanted({ entries, side }), topic)
+      .catch((error: unknown) => this.hooks.emitError(errorMessage(error)));
   }
 
-  private async recipientCertificates(
-    recipients: string[],
-    topic: string,
-    identity: MailIdentity,
-  ): Promise<Map<string, PublicKey>> {
-    const result = new Map<string, PublicKey>();
-    for (const jid of recipients) {
-      result.set(jid, jid === this.hooks.account()
-        ? identity.publicKey
-        : await this.certificate(jid, topic));
-    }
-    return result;
+  private async getServiceSigningKey(service: string, jws: string): Promise<CryptoKey | null> {
+    const parts = jws.split(".");
+    if (parts.length !== 3) return null;
+    const header = JSON.parse(new TextDecoder().decode(fromBase64url(parts[0]))) as { kid?: string };
+    const kid = header.kid;
+    if (!kid) return null;
+    const cached = this.serviceSigningKeys.get(`${service}|${kid}`);
+    if (cached) return cached.key;
+    await this.loadServiceSigningKeys(service);
+    return this.serviceSigningKeys.get(`${service}|${kid}`)?.key ?? null;
   }
 
-  private async certificate(jid: string, topic?: string): Promise<PublicKey> {
-    const normalized = bareJid(jid);
-    const cached = this.certificates.get(normalized);
-    if (cached && Date.now() - cached.updated < 86_400_000) return cached.key;
-    const response = await this.hooks.iq("get", buildCertificateRequest(topic), normalized);
-    const element = response.getChild("certificate", MAIL_NAMESPACE);
-    const encoded = element?.getText().trim();
-    if (!encoded) throw new Error(`Kein Mail-Zertifikat für ${normalized}.`);
-    const key = await importMailCertificate(encoded, normalized);
-    const fingerprint = key.getFingerprint();
-    if (cached && cached.fingerprint !== fingerprint) {
-      throw new Error(`Mail-Key von ${normalized} hat sich geändert; bitte zuerst verifizieren.`);
+  private async loadServiceSigningKeys(service?: string): Promise<void> {
+    const target = service ?? this.mailService;
+    if (!target) return;
+    try {
+      const response = await this.hooks.iq("get", buildSigningKeysGet(), target);
+      const keys = parseSigningKeys(response);
+      for (const sk of keys) {
+        const key = await importMailSignaturePublicKey(decodeBase64(sk.key));
+        this.serviceSigningKeys.set(`${target}|${sk.id}`, { key, from: sk.from, until: sk.until });
+      }
+    } catch {
     }
-    this.certificates.set(normalized, { key, fingerprint, updated: Date.now() });
-    return key;
+  }
+
+  private async createMailState(account: string): Promise<StoredMailState> {
+    const { id, key } = generateMailKey();
+    const mailSignatureKey = await generateMailSignatureKey();
+    const deviceId = await this.hooks.deviceId();
+    const notBefore = Math.floor(Date.now() / 1000);
+    const certBytes = await this.hooks.createMailCertificate(mailSignatureKey.publicRaw, notBefore);
+    const mailCertificate = await decodeAndVerifyMailCertificate(certBytes, account, new Date(0));
+    return { mailKeyId: id, mailKey: key, mailSignatureKey, mailCertificate };
+  }
+
+  private async encodeMailKeyBackup(state: StoredMailState, code: string, account: string): Promise<string> {
+    const codeBytes = decodeRecoveryCode(code);
+    const recoveryKey = await deriveMailRecoveryKey(code);
+    const plaintext = concatBytes(fromHex(state.mailKeyId), state.mailKey);
+    const associatedData = new TextEncoder().encode(bareJid(account));
+    const sealed = await sealAesGcm({ plaintext, key: recoveryKey, associatedData });
+    return encodeBase64(sealed);
+  }
+
+  private async restoreFromBackup(
+    mailKeyId: string,
+    backup: string,
+    code: string,
+    account: string,
+  ): Promise<StoredMailState | null> {
+    try {
+      const recoveryKey = await deriveMailRecoveryKey(code);
+      const associatedData = new TextEncoder().encode(bareJid(account));
+      const plaintext = await openAesGcm({ sealed: decodeBase64(backup), key: recoveryKey, associatedData });
+      if (plaintext.length < 48) return null;
+      const id = plaintext.slice(0, 16);
+      const key = plaintext.slice(16, 48);
+      if (encodeBase64(id) !== encodeBase64(fromHex(mailKeyId))) return null;
+      const mailSignatureKey = await generateMailSignatureKey();
+      const notBefore = Math.floor(Date.now() / 1000);
+      const certBytes = await this.hooks.createMailCertificate(mailSignatureKey.publicRaw, notBefore);
+      const mailCertificate = await decodeAndVerifyMailCertificate(certBytes, account, new Date(0));
+      return {
+        mailKeyId: mailKeyId,
+        mailKey: key,
+        mailSignatureKey,
+        mailCertificate,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private async saveStoredState(account: string, state: StoredMailState): Promise<void> {
+    const data = JSON.stringify({
+      mailKeyId: state.mailKeyId,
+      mailKey: encodeBase64(state.mailKey),
+      mailSignatureKeyPrivate: encodeBase64(state.mailSignatureKey.privateRaw),
+      mailSignatureKeyPublic: encodeBase64(state.mailSignatureKey.publicRaw),
+      mailCertificate: encodeBase64(encodeMailCertificate(state.mailCertificate)),
+    });
+    await native.mailKeySave(account, data).catch(() => undefined);
+  }
+
+  private async loadStoredState(account: string): Promise<StoredMailState | null> {
+    try {
+      const raw = await native.mailKeyLoad(account);
+      if (!raw) return null;
+      const data = JSON.parse(raw) as {
+        mailKeyId: string;
+        mailKey: string;
+        mailSignatureKeyPrivate: string;
+        mailSignatureKeyPublic: string;
+        mailCertificate: string;
+      };
+      const mailSignatureKey = await importMailSignatureKey(
+        decodeBase64(data.mailSignatureKeyPrivate),
+        decodeBase64(data.mailSignatureKeyPublic),
+      );
+      const certBytes = decodeBase64(data.mailCertificate);
+      const mailCertificate = await decodeAndVerifyMailCertificate(certBytes, account, new Date(0));
+      return {
+        mailKeyId: data.mailKeyId,
+        mailKey: decodeBase64(data.mailKey),
+        mailSignatureKey,
+        mailCertificate,
+      };
+    } catch {
+      return null;
+    }
   }
 
   private async discoverMailService(): Promise<string> {
@@ -649,14 +879,38 @@ export class MailService {
     throw new Error("Kein Mail-Topics-Service wurde per Service Discovery gefunden.");
   }
 
-  private requireIdentity(): MailIdentity {
-    if (!this.identity) throw new Error("Mail Topics ist noch nicht eingerichtet oder der Recovery-Code fehlt.");
-    return this.identity;
+  private requireState(): StoredMailState {
+    if (!this.state) throw new Error("Mail Topics ist noch nicht eingerichtet oder der Recovery-Code fehlt.");
+    return this.state;
   }
 }
 
-function topicKey(topic: string, side?: string): string {
-  return `${bareJid(topic)}|${side ?? ""}`;
+function makeTopicKey(topic: string, side?: string, groupId?: string, epoch?: number): string {
+  const base = `${bareJid(topic)}|${side ?? ""}`;
+  return groupId !== undefined ? `${base}|${groupId}|${epoch ?? 0}` : base;
+}
+
+function padTo2048(data: Uint8Array): Uint8Array {
+  const remainder = data.length % 2048;
+  if (remainder === 0) return data;
+  const padded = new Uint8Array(data.length + (2048 - remainder));
+  padded.set(data);
+  padded.fill(0x20, data.length);
+  return padded;
+}
+
+function trimPadding(data: Uint8Array): Uint8Array {
+  let end = data.length;
+  while (end > 0 && data[end - 1] === 0x20) end -= 1;
+  return data.slice(0, end);
+}
+
+function fromHex(hex: string): Uint8Array {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i += 1) {
+    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
 }
 
 function isItemNotFound(error: unknown): boolean {

@@ -59,9 +59,10 @@ import {
   type GroupLogEntry,
   type SpaceListEntry,
 } from "./protocols/groups.js";
-import { isTauri, native, type DeviceIdentity } from "./tauri.js";
+import { isTauri, native, type DeviceIdentity, type GroupData } from "./tauri.js";
 import { MailService, type MailSetupChallenge } from "./mail-service.js";
 import { logError, logLine } from "./logger.js";
+import { encodeBase64, decodeBase64 as decodeBase64Bytes } from "./protocols/binary.js";
 
 export type ConnectionStatus = "disconnected" | "connecting" | "linking" | "degraded" | "connected";
 
@@ -1363,6 +1364,49 @@ export class XmppService {
       },
       emitMessage: (message) => this.emitMessage(message),
       emitError: (message) => this.emitError(message),
+      mlsExportTopicKey: (conversationJid) =>
+        native.mlsExportTopicKey(this.account, conversationJid),
+      mlsEnsureGroup: async (conversationJid, _memberJids) => {
+        const existing = await native.mlsGroupState(this.account, conversationJid).catch(() => null);
+        if (existing) return { groupId: existing.group_id, epoch: existing.epoch };
+        const groupId = encodeBase64(crypto.getRandomValues(new Uint8Array(16)));
+        const created = await native.mlsCreateMailGroup(this.account, conversationJid, groupId);
+        return { groupId: created.group_id, epoch: created.epoch };
+      },
+      mlsPrepareCommit: async (conversationJid) => {
+        const hasPending = await native.mlsHasPendingProposals(this.account, conversationJid).catch(() => false);
+        if (!hasPending) return null;
+        const commit = await native.mlsCommitPending(this.account, conversationJid);
+        const commitEl = buildCommit({
+          epoch: commit.epoch - 1,
+          handshake: commit.commit,
+          welcome: commit.welcome,
+          groupInfo: commit.group_info,
+        });
+        const state = await native.mlsGroupState(this.account, conversationJid).catch(() => null);
+        return {
+          commit: commitEl,
+          groupId: state?.group_id ?? "",
+          epoch: commit.epoch,
+        };
+      },
+      createMailCertificate: async (mailSignatureKey, notBefore) => {
+        const encoded = await native.mlsCreateMailCertificate(
+          this.account,
+          encodeBase64(mailSignatureKey),
+          notBefore,
+        );
+        return decodeBase64Bytes(encoded);
+      },
+      deviceId: async () => {
+        const identity = await native.mlsIdentity(this.account);
+        if (!identity) throw new Error("MLS-Identität fehlt.");
+        const bytes = new Uint8Array(identity.device_id.length / 2);
+        for (let i = 0; i < bytes.length; i += 1) {
+          bytes[i] = parseInt(identity.device_id.slice(i * 2, i * 2 + 2), 16);
+        }
+        return bytes;
+      },
     });
   }
 

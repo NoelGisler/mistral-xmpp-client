@@ -78,6 +78,10 @@ pub fn run() {
             mls_process_message,
             mls_encrypt_application,
             mls_group_state,
+            mls_create_mail_group,
+            mls_export_topic_key,
+            mls_create_mail_certificate,
+            mls_identity_public_key,
             mail_key_load,
             mail_key_save,
             recovery_code_load,
@@ -512,6 +516,52 @@ fn mls_group_state(
     conversation_jid: String,
 ) -> Result<GroupData, String> {
     with_mls(&state, |mls| mls.group_state(&conversation_jid, &account))
+}
+
+#[tauri::command]
+fn mls_export_topic_key(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    conversation_jid: String,
+) -> Result<String, String> {
+    with_mls(&state, |mls| mls.export_topic_key(&account, &conversation_jid))
+}
+
+#[tauri::command]
+fn mls_create_mail_group(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    conversation_jid: String,
+    group_id: String,
+) -> Result<GroupData, String> {
+    let group_id_bytes = decode_base64(&group_id)?;
+    with_mls(&state, |mls| {
+        mls.create_mail_group(&account, &conversation_jid, &group_id_bytes)
+    })
+}
+
+#[tauri::command]
+fn mls_create_mail_certificate(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    mail_signature_key: String,
+    not_before: u64,
+) -> Result<String, String> {
+    let key_bytes = decode_base64(&mail_signature_key)?;
+    let key: [u8; 32] = key_bytes
+        .try_into()
+        .map_err(|_| "mail signature key must be 32 bytes".to_owned())?;
+    with_mls(&state, |mls| {
+        mls.create_mail_certificate(&account, &key, not_before)
+    })
+}
+
+#[tauri::command]
+fn mls_identity_public_key(
+    state: tauri::State<'_, AppState>,
+    account: String,
+) -> Result<String, String> {
+    with_mls(&state, |mls| mls.identity_public_key(&account))
 }
 
 #[tauri::command]

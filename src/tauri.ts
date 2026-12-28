@@ -148,6 +148,14 @@ export const native = {
     nativeInvoke<string>("mls_encrypt_application", { account, conversationJid, envelopeXml, stanzaId }),
   mlsGroupState: (account: string, conversationJid: string) =>
     nativeInvoke<GroupData>("mls_group_state", { account, conversationJid }),
+  mlsCreateMailGroup: (account: string, conversationJid: string, groupId: string) =>
+    nativeInvoke<GroupData>("mls_create_mail_group", { account, conversationJid, groupId }),
+  mlsExportTopicKey: (account: string, conversationJid: string) =>
+    nativeInvoke<string>("mls_export_topic_key", { account, conversationJid }),
+  mlsCreateMailCertificate: (account: string, mailSignatureKey: string, notBefore: number) =>
+    nativeInvoke<string>("mls_create_mail_certificate", { account, mailSignatureKey, notBefore }),
+  mlsIdentityPublicKey: (account: string) =>
+    nativeInvoke<string>("mls_identity_public_key", { account }),
   mailKeyLoad: (account: string) => nativeInvoke<string | null>("mail_key_load", { account }),
   mailKeySave: (account: string, privateKey: string) =>
     nativeInvoke<void>("mail_key_save", { account, privateKey }),

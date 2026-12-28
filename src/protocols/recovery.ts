@@ -61,6 +61,14 @@ export async function recoveryCodeId(value: string): Promise<string> {
   return Array.from(derived, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+export async function deriveMlsRecoveryKey(value: string): Promise<Uint8Array> {
+  return deriveRecoveryBits(value, "XMPP-MLS Recovery v1", 256);
+}
+
+export async function deriveMailRecoveryKey(value: string): Promise<Uint8Array> {
+  return deriveRecoveryBits(value, "XMPP Mail Recovery v1", 256);
+}
+
 export async function deriveRecoveryBits(value: string, info: string, length: number): Promise<Uint8Array> {
   if (!globalThis.crypto?.subtle) throw new Error("Web Crypto ist nicht verfügbar.");
   const key = await globalThis.crypto.subtle.importKey(
