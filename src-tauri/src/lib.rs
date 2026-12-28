@@ -62,6 +62,8 @@ pub fn run() {
             mls_pending_reset,
             mls_commit_reset,
             mls_abort_reset,
+            mls_delete_identity,
+            mls_delete_orphaned_identity,
             mls_generate_key_package,
             mls_create_group,
             mls_join_welcome,
@@ -300,6 +302,22 @@ fn mls_commit_reset(
 #[tauri::command]
 fn mls_abort_reset(state: tauri::State<'_, AppState>, account: String) -> Result<bool, String> {
     with_mls(&state, |mls| mls.abort_identity_reset(&account))
+}
+
+#[tauri::command]
+fn mls_delete_identity(state: tauri::State<'_, AppState>, account: String) -> Result<bool, String> {
+    with_mls(&state, |mls| mls.delete_identity(&account))
+}
+
+#[tauri::command]
+fn mls_delete_orphaned_identity(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    server_identity_key: String,
+) -> Result<bool, String> {
+    with_mls(&state, |mls| {
+        mls.delete_orphaned_identity(&account, &server_identity_key)
+    })
 }
 
 #[tauri::command]

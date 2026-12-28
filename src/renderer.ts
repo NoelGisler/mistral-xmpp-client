@@ -46,13 +46,13 @@ interface RendererState {
   resetPassword: string;
   resetConfirmation: string;
   approvalCodes: Map<string, string>;
+  pairingResetConfirmation: string;
   login: {
     jid: string;
     password: string;
     service: string;
     recoveryCode: string;
     mailService: string;
-    allowDegraded: boolean;
   };
   error: string | null;
   busy: boolean;
@@ -80,13 +80,13 @@ const state: RendererState = {
   resetPassword: "",
   resetConfirmation: "",
   approvalCodes: new Map(),
+  pairingResetConfirmation: "",
   login: {
     jid: "",
     password: "",
     service: "",
     recoveryCode: "",
     mailService: "",
-    allowDegraded: false,
   },
   error: null,
   busy: false,
@@ -172,7 +172,6 @@ function renderLogin(root: HTMLElement): void {
           <label><span>XMPP-Service (leer = automatisch)</span><input id="login-service" placeholder="SRV-Autodetect oder xmpps://example.org:5223" /></label>
           <label><span>Recovery-Code (nur zur Mail-Wiederherstellung)</span><input id="login-recovery" autocomplete="off" placeholder="32 Base32-Zeichen" /></label>
           <label><span>Mail-Service (optional)</span><input id="login-mail-service" placeholder="mail.example.org" /></label>
-          <label class="degraded-option"><input id="login-degraded" type="checkbox" /><span>Bei MLS-/Entschlüsselungsfehlern eingeschränkt anmelden (MLS-Chats nur lesen, kein Klartext-Fallback)</span></label>
           <button id="login-submit" type="submit">Verbinden</button>
         </form>
         <p id="login-error" class="form-error" role="alert" hidden></p>
@@ -190,7 +189,6 @@ function renderLogin(root: HTMLElement): void {
   const serviceInput = byId<HTMLInputElement>("login-service");
   const recoveryInput = byId<HTMLInputElement>("login-recovery");
   const mailServiceInput = byId<HTMLInputElement>("login-mail-service");
-  const degradedInput = byId<HTMLInputElement>("login-degraded");
   const submitButton = byId<HTMLButtonElement>("login-submit");
   const error = byId<HTMLParagraphElement>("login-error");
   jidInput.value = state.login.jid;
@@ -198,8 +196,7 @@ function renderLogin(root: HTMLElement): void {
   serviceInput.value = state.login.service;
   recoveryInput.value = state.login.recoveryCode;
   mailServiceInput.value = state.login.mailService;
-  degradedInput.checked = state.login.allowDegraded;
-  for (const input of [jidInput, passwordInput, serviceInput, recoveryInput, mailServiceInput, degradedInput]) {
+  for (const input of [jidInput, passwordInput, serviceInput, recoveryInput, mailServiceInput]) {
     input.disabled = state.busy;
   }
   submitButton.disabled = state.busy;
@@ -211,7 +208,6 @@ function renderLogin(root: HTMLElement): void {
   serviceInput.addEventListener("input", () => { state.login.service = serviceInput.value; });
   recoveryInput.addEventListener("input", () => { state.login.recoveryCode = recoveryInput.value; });
   mailServiceInput.addEventListener("input", () => { state.login.mailService = mailServiceInput.value; });
-  degradedInput.addEventListener("change", () => { state.login.allowDegraded = degradedInput.checked; });
   byId<HTMLFormElement>("login-form").addEventListener("submit", (event) => {
     event.preventDefault();
     void connect();
@@ -294,7 +290,7 @@ function renderLinking(root: HTMLElement): void {
         <div class="button-row">
           <button id="linking-complete" type="button">Zertifikat prüfen und Gerät aktivieren</button>
           <button id="linking-degraded" class="secondary-button" type="button">Ohne Entschlüsselung fortfahren</button>
-          <button id="linking-retry" class="secondary-button" type="button">Pairing-Code anfordern</button>
+          <button id="linking-retry" class="secondary-button" type="button">${link?.deviceId ? "Pairing-Status aktualisieren" : "Code anzeigen und pairen"}</button>
           <button id="linking-disconnect" class="secondary-button" type="button">Trennen</button>
           <button id="linking-settings" class="secondary-button" type="button">Einstellungen</button>
         </div>
@@ -349,7 +345,8 @@ async function requestNewDevicePairing(): Promise<void> {
   state.busy = true;
   render();
   try {
-    await xmppService.requestNewDevicePairing();
+    await xmppService.requestNewDevicePairing(state.pairingResetConfirmation);
+    state.pairingResetConfirmation = "";
   } catch (error) {
     state.error = errorMessage(error);
   } finally {
@@ -367,6 +364,7 @@ async function completeDeviceLink(): Promise<void> {
     state.ownJid = result.jid;
     state.status = result.status;
     state.settingsOpen = false;
+    state.pairingResetConfirmation = "";
     state.resetPassword = "";
     state.resetConfirmation = "";
   } catch (error) {
@@ -386,6 +384,7 @@ async function continueDegraded(): Promise<void> {
     state.ownJid = result.jid;
     state.status = result.status;
     state.settingsOpen = false;
+    state.pairingResetConfirmation = "";
     state.resetPassword = "";
     state.resetConfirmation = "";
   } catch (error) {
@@ -575,10 +574,25 @@ function renderPairingRoleSelector(container: HTMLElement): void {
 function renderNewDeviceSettings(container: HTMLElement): void {
   const link = xmppService.deviceLinkState;
   const section = element("section", "settings-section");
+  const resetLabel = element("label", "reset-confirmation-label");
+  const resetInput = element("input");
+  resetInput.type = "text";
+  resetInput.value = state.pairingResetConfirmation;
+  resetInput.placeholder = "RESET";
+  resetInput.autocomplete = "off";
+  resetInput.disabled = state.busy;
+  resetInput.addEventListener("input", () => {
+    state.pairingResetConfirmation = resetInput.value;
+  });
+  resetLabel.append(
+    element("span", "", "Vorhandene Identität ersetzen? Zum Löschen RESET eingeben"),
+    resetInput,
+  );
   section.append(
     element("h3", "settings-section-title", "MLS-Pairing: neues Gerät"),
     element("p", "settings-hint", "Dieses Gerät registriert sich ohne Zertifikat. Nachdem ein bestehendes Gerät bestätigt hat, erscheint hier der sechsstellige Code. Gib ihn auf dem bestehenden Gerät ein."),
-    element("p", "settings-hint", "Diese Rolle benötigt ein frisches Profil ohne vorhandene MLS-Identität. Eine vorhandene Identität wird nicht überschrieben."),
+    element("p", "settings-hint", "Mit RESET wird zuerst das alte Server-Gerät entfernt und danach die lokale Identität gelöscht. Für das Pairing wird ein anderes bestehendes Gerät benötigt; falls keines mehr existiert, verwende stattdessen „Identität verloren? Reset“."),
+    resetLabel,
     element("p", "settings-status", link?.message ?? "Pairing wird vorbereitet…"),
   );
   if (link?.code) {
@@ -587,7 +601,9 @@ function renderNewDeviceSettings(container: HTMLElement): void {
     section.append(codeRow);
   }
   const actions = element("div", "button-row");
-  const request = element("button", "secondary-button", link?.code ? "Pairing-Status aktualisieren" : "Pairing-Code anfordern");
+  const request = element("button", "secondary-button", link?.code
+    ? "Pairing-Status aktualisieren"
+    : link?.deviceId ? "Pairing-Code anfordern" : "Code anzeigen und pairen");
   request.type = "button";
   request.disabled = state.busy;
   request.addEventListener("click", () => { void requestNewDevicePairing(); });
@@ -1100,6 +1116,7 @@ xmppService.onStatus((payload) => {
     state.newKind = "direct";
     state.settingsOpen = false;
     state.settingsPairingRole = "existing";
+    state.pairingResetConfirmation = "";
     state.mobilePanel = "list";
     state.composeBody = "";
     state.mailSetup = null;

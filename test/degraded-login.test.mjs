@@ -13,23 +13,23 @@ function serviceWith() {
   return service;
 }
 
-test("MLS-Fehler kann ausdrücklich in einen eingeschränkten Login münden", async () => {
+test("MLS-Fehler fällt immer in einen eingeschränkten Login zurück", async () => {
   const service = serviceWith();
   service.initializeMlsDevice = async () => { throw new Error("identity mismatch"); };
   service.completeDegradedSession = async () => ({ jid: ownJid, status: "degraded" });
   const errors = [];
   service.onError((message) => errors.push(message));
-  assert.deepEqual(await service.completeMlsLogin({}, true), { jid: ownJid, status: "degraded" });
+  assert.deepEqual(await service.completeMlsLogin({}), { jid: ownJid, status: "degraded" });
   assert.equal(errors.length, 1);
   assert.match(errors[0], /identity mismatch/);
 });
 
-test("Auch ein KeyPackage-/Sessionfehler kann ausdrücklich umgangen werden", async () => {
+test("Auch ein KeyPackage-/Sessionfehler fällt in den eingeschränkten Login zurück", async () => {
   const service = serviceWith();
   service.initializeMlsDevice = async () => ({ status: "ready", replace: false });
   service.completeConnectedSession = async () => { throw new Error("publish forbidden"); };
   service.completeDegradedSession = async () => ({ jid: ownJid, status: "degraded" });
-  assert.deepEqual(await service.completeMlsLogin({}, true), { jid: ownJid, status: "degraded" });
+  assert.deepEqual(await service.completeMlsLogin({}), { jid: ownJid, status: "degraded" });
 });
 
 test("Der normale MLS-Login bleibt unverändert", async () => {
@@ -40,27 +40,14 @@ test("Der normale MLS-Login bleibt unverändert", async () => {
     return { jid: ownJid, status: "connected" };
   };
   service.completeDegradedSession = async () => { throw new Error("unexpected degraded login"); };
-  assert.deepEqual(await service.completeMlsLogin({}, false), { jid: ownJid, status: "connected" });
+  assert.deepEqual(await service.completeMlsLogin({}), { jid: ownJid, status: "connected" });
 });
 
-test("MLS-Fehler bleibt ohne ausdrückliche Zustimmung fatal", async () => {
-  const service = serviceWith();
-  let degraded = false;
-  service.initializeMlsDevice = async () => { throw new Error("identity mismatch"); };
-  service.completeDegradedSession = async () => {
-    degraded = true;
-    return { jid: ownJid, status: "degraded" };
-  };
-  await assert.rejects(service.completeMlsLogin({}, false), /identity mismatch/);
-  assert.equal(degraded, false);
-});
-
-test("Linking kann ausdrücklich umgangen werden, ohne den Standardpfad zu ändern", async () => {
+test("Linking bleibt eine direkte Pairing-Abfrage statt eines automatischen Degraded-Logins", async () => {
   const service = serviceWith();
   service.initializeMlsDevice = async () => ({ status: "linking" });
-  service.completeDegradedSession = async () => ({ jid: ownJid, status: "degraded" });
-  assert.deepEqual(await service.completeMlsLogin({}, true), { jid: ownJid, status: "degraded" });
-  assert.deepEqual(await service.completeMlsLogin({}, false), { jid: ownJid, status: "linking" });
+  service.completeDegradedSession = async () => { throw new Error("unexpected degraded login"); };
+  assert.deepEqual(await service.completeMlsLogin({}), { jid: ownJid, status: "linking" });
 });
 
 test("Eingeschränkter Login bleibt best-effort und blockiert MLS-Versand", async () => {
