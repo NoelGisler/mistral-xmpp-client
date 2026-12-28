@@ -5,11 +5,30 @@ import { native } from "./tauri.js";
 
 const NS_STREAM = "http://etherx.jabber.org/streams";
 
-interface SocketParameters {
+export interface SocketParameters {
   host: string;
   port: number;
   serverName: string;
   caCertificatePem?: string;
+}
+
+export function directTlsSocketParameters(service: string): SocketParameters | undefined {
+  try {
+    const url = new URL(service);
+    if (url.protocol !== "xmpps:" || !url.hostname || url.username || url.password ||
+        (url.pathname !== "/" && url.pathname !== "")) {
+      return undefined;
+    }
+    const port = url.port ? Number(url.port) : 5223;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return undefined;
+    const hostname = url.hostname;
+    const host = hostname.startsWith("[") && hostname.endsWith("]")
+      ? hostname.slice(1, -1)
+      : hostname;
+    return { host, port, serverName: host };
+  } catch {
+    return undefined;
+  }
 }
 
 export class TauriDirectTlsSocket extends EventEmitter {
@@ -87,15 +106,7 @@ export class TauriDirectTlsSocket extends EventEmitter {
 
 export class DirectTlsConnection extends Connection {
   socketParameters(service: string): SocketParameters | undefined {
-    const url = new URL(service);
-    if (url.protocol !== "xmpps:" || !url.hostname) return undefined;
-    const options = this.options as { domain?: string; caCertificatePem?: string };
-    return {
-      host: url.hostname,
-      port: url.port ? Number(url.port) : 5223,
-      serverName: options.domain || url.hostname,
-      caCertificatePem: options.caCertificatePem,
-    };
+    return directTlsSocketParameters(service);
   }
 
   headerElement(): Element {
@@ -131,6 +142,27 @@ Object.assign(DirectTlsConnection.prototype, {
   Socket: TauriDirectTlsSocket,
   Parser,
 });
+
+interface DirectTlsClient {
+  transports: unknown[];
+  socketParameters(service: string): SocketParameters | undefined;
+}
+
+export function installDirectTlsTransport(
+  client: DirectTlsClient,
+  options: { domain: string; caCertificatePem?: string },
+): void {
+  client.transports.splice(0, client.transports.length, DirectTlsConnection);
+  client.socketParameters = (service: string): SocketParameters => {
+    const parameters = directTlsSocketParameters(service);
+    if (!parameters) throw new Error("Der Direct-TLS-Service wird nicht unterstützt.");
+    return {
+      ...parameters,
+      serverName: options.domain || parameters.serverName,
+      caCertificatePem: options.caCertificatePem,
+    };
+  };
+}
 
 function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));

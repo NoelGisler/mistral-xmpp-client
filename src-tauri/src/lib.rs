@@ -6,8 +6,8 @@ use std::{
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use tauri::Manager;
 use xmpp_core::{
-    CommitData, DeviceIdentity, DirectTlsManager, DirectTlsReadResult, GroupData, IdentityStore,
-    KeyPackageData, MlsEngine, ProcessedData,
+    autodetect, CommitData, DetectedConnection, DeviceIdentity, DirectTlsManager,
+    DirectTlsReadResult, GroupData, IdentityStore, KeyPackageData, MlsEngine, ProcessedData,
 };
 
 struct AppState {
@@ -29,6 +29,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            direct_tls_autodetect,
             direct_tls_connect,
             direct_tls_write,
             direct_tls_read,
@@ -58,6 +59,11 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[tauri::command]
+async fn direct_tls_autodetect(domain: String) -> Result<DetectedConnection, String> {
+    autodetect(&domain).await.map_err(error_string)
 }
 
 #[tauri::command]

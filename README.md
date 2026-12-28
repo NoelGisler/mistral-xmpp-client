@@ -16,8 +16,8 @@ Ein plattformübergreifender XMPP-Client mit **Tauri 2**, **TypeScript**, **Open
 ### Transport und Login
 
 - Native TCP-Verbindung mit Direct TLS 1.3 über `rustls`; Standardport **5223**.
-- Login-Service ausschließlich als `xmpps://host[:port]`, zum Beispiel `xmpps://example.org:5223`.
-- Zertifikatsprüfung gegen die WebPKI-Roots; optional zusätzliche CA als PEM.
+- Der Login-Service ist optional: Bei leerer Angabe sucht der native Resolver nach `_xmpps-client._tcp.<JID-Domain>` (SRV, 3 Sekunden Timeout) und nutzt sonst die JID-Domain auf Port **5223**. Manuell ist weiterhin `xmpps://host[:port]` möglich.
+- Bei SRV-Umleitung werden nur Host und Port übernommen; Stream-Domain, SNI und Zertifikatsprüfung bleiben an der JID-Domain gebunden. Zertifikate werden gegen die WebPKI-Roots geprüft, optional mit zusätzlicher CA als PEM.
 - SASL2, Bind2, FAST und Stream Management über xmpp.js. Legacy SASL, legacy Resource-Binding, STARTTLS und WebSocket-Fallback werden abgelehnt.
 - Die native Tauri-Laufzeit ist erforderlich; die Weboberfläche ist kein unverschlüsselter Fallback-Client.
 
@@ -86,8 +86,8 @@ npm run tauri dev
 
 Aktueller Stand:
 
-- `npm test`: **43 Tests bestanden**, einschließlich OpenPGP-Roundtrips, veröffentlichter Mail-Vektoren, Topic-Posts mit zwei Records, Mailbox-Entschlüsselung, Receipt-Regeln, Recovery-Setup, Space-Routing und Replay-Ablehnung.
-- Rust-Core: **10 Tests bestanden** mit echten OpenMLS-Operationen und Mail-State-Persistenz.
+- `npm test`: **47 Tests bestanden**, einschließlich Transportauswahl über den echten xmpp.js-Connect-Pfad, SRV-Autodetect, OpenPGP-Roundtrips, veröffentlichter Mail-Vektoren, Receipt-Regeln, Space-Routing und Replay-Ablehnung.
+- Rust-Core: **14 Tests bestanden** mit echten OpenMLS-Operationen, Mail-State-Persistenz und SRV-Auswahl-/Fallback-Tests.
 - `npm run build`: TypeScript und Vite-Produktionsbuild bestanden.
 
 ### Android und iOS

@@ -5,6 +5,12 @@ export interface DirectTlsReadResult {
   closed: boolean;
 }
 
+export interface DetectedConnection {
+  host: string;
+  port: number;
+  source: string;
+}
+
 export interface DeviceIdentity {
   account: string;
   device_id: string;
@@ -61,6 +67,8 @@ export async function nativeInvoke<T>(command: string, args: Record<string, unkn
 }
 
 export const native = {
+  directTlsAutodetect: (domain: string) =>
+    nativeInvoke<DetectedConnection>("direct_tls_autodetect", { domain }),
   directTlsConnect: (host: string, port: number, serverName: string, caCertificatePem?: string) =>
     nativeInvoke<number>("direct_tls_connect", {
       host,
