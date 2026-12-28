@@ -21,13 +21,17 @@ import {
 import {
   blobText,
   buildCommit,
+  buildDevicesRequest,
   buildParametersRequest,
   buildPublish,
+  buildRegister,
   buildStateRequest,
   epochAttribute,
   encryptedPayload,
   mlsChild,
   mlsControlChildren,
+  parseDeviceList,
+  requireMlsChild,
 } from "./protocols/mls.js";
 import {
   buildCreateSpace,
@@ -227,17 +231,17 @@ export class XmppService {
     });
 
     try {
-      stage = "MLS-Identität initialisieren";
-      logLine(`Connect: ${stage}`);
-      await native.mlsInitialize(this.account);
       stage = "XMPP-Login (SASL2/Bind2)";
       logLine(`Connect: ${stage}`);
       await xmpp.start();
       this.ownJid = xmpp.jid?.toString?.() || this.ownJid || account;
       this.account = bareJid(this.ownJid || account);
+      stage = "MLS-Gerät initialisieren";
+      logLine(`Connect: ${stage}`);
+      const replaceKeyPackages = await this.initializeMlsDevice(xmpp);
       stage = "MLS-KeyPackages erzeugen und publizieren";
       logLine(`Connect: ${stage}`);
-      await this.publishKeyPackages(xmpp);
+      await this.publishKeyPackages(xmpp, replaceKeyPackages);
       stage = "Spaces laden";
       logLine(`Connect: ${stage}`);
       await this.requestSpaceList(xmpp);
@@ -785,6 +789,52 @@ export class XmppService {
     }
   }
 
+  private async initializeMlsDevice(xmpp: XmppClient): Promise<boolean> {
+    const localIdentity = await native.mlsIdentity(this.account);
+    const response = await this.iqRequest(
+      xmpp,
+      "get",
+      buildDevicesRequest(localIdentity?.device_id),
+    );
+    const deviceList = parseDeviceList(response);
+    if (deviceList.identityKey) {
+      if (!localIdentity) {
+        throw new Error(
+          "Auf dem Server existiert bereits eine MLS-Identität. Device-Linking oder Recovery ist erforderlich.",
+        );
+      }
+      if (deviceList.identityKey !== localIdentity.identity_public_key) {
+        throw new Error("Die lokale MLS-Identität passt nicht zur Identität auf dem Server. Recovery ist erforderlich.");
+      }
+      const ownDevice = deviceList.devices.find((device) => device.id === localIdentity.device_id);
+      if (!ownDevice) {
+        throw new Error(
+          "Dieses MLS-Gerät ist auf dem Server nicht mehr registriert. Device-Linking oder Recovery ist erforderlich.",
+        );
+      }
+      if (ownDevice.status === "dormant") return true;
+      if (ownDevice.status !== "active") {
+        throw new Error(
+          `MLS-Gerät ist nicht aktiv (Status: ${ownDevice.status ?? "unbekannt"}). Device-Linking oder Recovery ist erforderlich.`,
+        );
+      }
+      return false;
+    }
+    if (deviceList.devices.length > 0) {
+      throw new Error("MLS-Geräteliste ist ohne Identity-Key unvollständig.");
+    }
+
+    const identity = localIdentity ?? await native.mlsInitialize(this.account);
+    const registration = await this.iqRequest(xmpp, "set", buildRegister(identity));
+    const registered = requireMlsChild(registration, "registered");
+    if (registered.attrs.status !== "active") {
+      throw new Error(
+        `MLS-Gerät wurde nicht aktiviert (Status: ${registered.attrs.status ?? "unbekannt"}). Device-Linking ist erforderlich.`,
+      );
+    }
+    return false;
+  }
+
   private async publishKeyPackages(xmpp: XmppClient, replace = false): Promise<void> {
     if (this.publishedKeyPackages.has(this.account) && !replace) return;
     const identity = await native.mlsIdentity(this.account);
@@ -794,10 +844,11 @@ export class XmppService {
       packages.push(await native.mlsKeyPackage(this.account));
     }
     packages.push(await native.mlsKeyPackage(this.account, true));
-    await this.iqRequest(xmpp, "set", buildPublish(identity.device_id, packages.map((item) => ({
+    const publish = buildPublish(identity.device_id, packages.map((item) => ({
       message: item.message,
       lastResort: item.last_resort,
-    }))));
+    })), replace);
+    await this.iqRequest(xmpp, "set", publish);
     this.publishedKeyPackages.add(this.account);
   }
 

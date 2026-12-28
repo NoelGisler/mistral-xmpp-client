@@ -80,9 +80,57 @@ export function buildStateRequest(withJid?: string): Element {
   });
 }
 
-export function buildPublish(deviceId: string, packages: { message: string; lastResort?: boolean }[]): Element {
+export function buildDevicesRequest(deviceId?: string): Element {
+  return xml("devices", {
+    xmlns: MLS_NAMESPACE,
+    ...(deviceId ? { device: deviceId } : {}),
+  });
+}
+
+export function buildRegister(identity: {
+  device_id: string;
+  identity_public_key: string;
+  certificate: string;
+}, name = "Tauri"): Element {
+  if (!identity.device_id || !identity.identity_public_key || !identity.certificate) {
+    throw new Error("MLS-Registrierung ist unvollständig.");
+  }
+  return xml("register", {
+    xmlns: MLS_NAMESPACE,
+    device: identity.device_id,
+    name,
+    "identity-key": identity.identity_public_key,
+  }, xml("certificate", {}, identity.certificate));
+}
+
+export function parseDeviceList(stanza: Element): {
+  identityKey: string | null;
+  devices: { id: string; status: string | null; name?: string }[];
+} {
+  const list = mlsChild(stanza, "devices") ??
+    (stanza.getName() === "devices" && stanza.getNS() === MLS_NAMESPACE ? stanza : null);
+  if (!list) throw new Error("MLS-Antwort enthält keine Geräteliste.");
+  return {
+    identityKey: list.attrs["identity-key"] || null,
+    devices: list.getChildren("device", MLS_NAMESPACE).map((device) => {
+      const id = device.attrs.id;
+      if (!id) throw new Error("MLS-Geräteliste enthält ein Gerät ohne ID.");
+      return { id, status: device.attrs.status ?? null, name: device.attrs.name };
+    }),
+  };
+}
+
+export function buildPublish(
+  deviceId: string,
+  packages: { message: string; lastResort?: boolean }[],
+  replace = false,
+): Element {
   if (!deviceId || packages.length === 0) throw new Error("KeyPackage-Veröffentlichung ist leer.");
-  return xml("publish", { xmlns: MLS_NAMESPACE, device: deviceId }, ...packages.map((item) =>
+  return xml("publish", {
+    xmlns: MLS_NAMESPACE,
+    device: deviceId,
+    ...(replace ? { replace: "true" } : {}),
+  }, ...packages.map((item) =>
     xml("key-package", item.lastResort ? { "last-resort": "true" } : {}, item.message),
   ));
 }
