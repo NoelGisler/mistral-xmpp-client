@@ -36,6 +36,13 @@ Ein plattformübergreifender XMPP-Client mit **Tauri 2**, **TypeScript**, **Open
 - Space-/Channel-Listen, Space-Erstellung und State-Abfrage, konsekutive Sequenzen pro Log, Duplikatbehandlung, Gap-Pufferung und MAM-Gap-Anfragen sowie Channel-bezogene Read Positions.
 - `log='channel'` wird nur für private Channels akzeptiert; nummerierte Entries werden nur als `groupchat` verarbeitet. Das alte `urn:xmpp:groups:0` ist deaktiviert.
 
+### Geräte verknüpfen oder Identität zurücksetzen
+
+- **Neues Gerät ohne lokale Identität:** Nach dem normalen Login registriert der Client ein pending Gerät. Auf einem bestehenden Gerät erscheint die Anfrage unter **Geräteverknüpfung**. Nach **Verknüpfung starten** zeigt das neue Gerät einen sechsstelligen Code; dieser wird ausschließlich auf dem Bestandsgerät eingegeben. Erst danach signiert das Bestandsgerät das Zertifikat. Das neue Gerät übernimmt das Zertifikat erst nach ausdrücklicher Bestätigung.
+- **Nonce- und Code-Schutz:** Commitment, Reveal und Codeprüfung laufen nativ in Rust. Nonces sind nur einmal verwendbar, Bestätigungen laufen nach zehn Minuten ab, und ein falscher Code entfernt die pending Registrierung.
+- **Reset bei Verlust:** Der Bereich **Identität verloren? Reset** steht im Login und im Linking-Screen. Er erfordert ein frisches Passwort und die Eingabe von `RESET`. Die neue Identität wird zunächst nur staged gespeichert und ersetzt die lokale Identität erst nach aktivem `<registered/>` auf `<reset-identity/>`. Ein Abbruch lässt die alte Identität unverändert.
+- QR-Scanning und das optionale Teilen des privaten Identity-Keys über `<identity-secret/>` sind nicht implementiert. Ein nur über numerisches Linking hinzugefügtes Gerät kann daher zunächst keine weiteren Geräte genehmigen.
+
 ### Mail Topics und OpenPGP
 
 - **OpenPGP.js 6.3.0** als kryptografische Bibliothek; keine eigene Krypto-Implementierung und kein GnuPG.
@@ -96,8 +103,8 @@ npm run tauri dev
 
 Aktueller Stand:
 
-- `npm test`: **55 Tests bestanden**, einschließlich Transportauswahl über den echten xmpp.js-Connect-Pfad, SRV-Autodetect, MLS-Geräteregistrierung, OpenPGP-Roundtrips, veröffentlichter Mail-Vektoren, Receipt-Regeln, Space-Routing, Replay-Ablehnung und Logging-Schutzregeln.
-- Rust-Core: **14 Tests bestanden** mit echten OpenMLS-Operationen, Mail-State-Persistenz und SRV-Auswahl-/Fallback-Tests.
+- `npm test`: **63 Tests bestanden**, einschließlich Transportauswahl über den echten xmpp.js-Connect-Pfad, SRV-Autodetect, MLS-Geräteregistrierung, Device-Linking, Reset-Abläufen, OpenPGP-Roundtrips, veröffentlichter Mail-Vektoren, Receipt-Regeln, Space-Routing, Replay-Ablehnung und Logging-Schutzregeln.
+- Rust-Core: **18 Tests bestanden** mit echten OpenMLS-Operationen, Zwei-Geräte-Linking, transaktionalem Reset, Mail-State-Persistenz und SRV-Auswahl-/Fallback-Tests.
 - Logging-Modul: **2 Tests bestanden** für bereinigte Einträge und appendierendes Dateilogging.
 - `npm run build`: TypeScript und Vite-Produktionsbuild bestanden.
 
@@ -121,7 +128,7 @@ Android benötigt Java, Android Studio und das Android SDK. iOS benötigt macOS 
 - **Mail-History und Keys:** Resealing/Supplying, vollständige Gap-Wiederherstellung über alle Pages, Private Data, Zertifikatsverifikation und Key-Change-Bestätigung in der UI, Key Replacement, Mail/Chat-Key-Linking sowie vollständige Korrektur-History und Side-Letter-Compose fehlen. Mehrere gleichzeitige Add-Änderungen werden abgelehnt.
 - **Offline-Mail:** ein persistenter Outbox-Versand und eine vollständige lokale, durchsuchbare Letter-Datenbank sind nicht implementiert.
 - **Spaces-Verwaltung:** Einladungen annehmen/ablehnen, Join-Links, Leave, Member-/Rollen-/Channel-Verwaltung, vollständige inkrementelle State-Changes und der automatische Abgleich privater Audiences mit MLS-Bäumen fehlen.
-- **Recovery und Devices:** vollständiger MLS-Recovery-Backup, Device-Linking und KeyPackage-Lebenszyklus sind nicht abgeschlossen. Die SQLite-App-Datenbank ersetzt kein Betriebssystem-Secure-Storage/Stronghold; der Schutz ruhender Schlüssel hängt daher auch vom Betriebssystem und App-Sandboxing ab.
+- **Recovery und Devices:** numerisches Device-Linking und Identitäts-Reset sind implementiert; MLS-Recovery-Backup, QR-Scanning, `<identity-secret/>`-Sharing und der vollständige KeyPackage-Lebenszyklus sind nicht abgeschlossen. Die SQLite-App-Datenbank ersetzt kein Betriebssystem-Secure-Storage/Stronghold; der Schutz ruhender Schlüssel hängt daher auch vom Betriebssystem und App-Sandboxing ab.
 - **Archive und weitere Profile:** vollständiges MAM-Catch-up, CSI, Push und Channel Binding/SCRAM-PLUS sind nicht abgeschlossen.
 - **Native Builds:** `cargo check --locked --manifest-path src-tauri/Cargo.toml` ist in dieser Umgebung durch fehlendes `pkg-config`/GLib blockiert; WebKitGTK und librsvg fehlen ebenfalls. Der unabhängige Rust-Core ist davon nicht betroffen.
 - Die Kombination der ProtoXEP-Kryptobausteine ist gemäß den Dokumenten selbst noch kryptografisch zu prüfen. Dieser Client beansprucht keine bestätigte vollständige Compliance.

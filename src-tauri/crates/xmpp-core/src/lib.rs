@@ -1,12 +1,14 @@
 pub mod discovery;
 pub mod identity;
+mod identity_link;
+mod identity_reset;
 pub mod mls;
 pub mod protocol;
 pub mod provider;
 pub mod transport;
 
 pub use discovery::{autodetect, DetectedConnection};
-pub use identity::{DeviceIdentity, IdentityStore, LinkCommitment, LinkNumber};
+pub use identity::{DeviceIdentity, IdentityStore, LinkCommitment, LinkNumber, PendingLinkData};
 pub use mls::{CommitData, GroupData, KeyPackageData, MlsEngine, ProcessedData};
 pub use protocol::{
     ConversationType, DeviceCertificate, DeviceCertificateTbs, LinkedDevice, StanzaBinding,

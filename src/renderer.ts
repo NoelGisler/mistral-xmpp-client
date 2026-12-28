@@ -37,6 +37,9 @@ interface RendererState {
   mailSetup: MailSetupChallenge | null;
   mailSetupCode: string;
   mailSetupConfirmed: boolean;
+  resetPassword: string;
+  resetConfirmation: string;
+  approvalCodes: Map<string, string>;
   login: {
     jid: string;
     password: string;
@@ -64,6 +67,9 @@ const state: RendererState = {
   mailSetup: null,
   mailSetupCode: "",
   mailSetupConfirmed: false,
+  resetPassword: "",
+  resetConfirmation: "",
+  approvalCodes: new Map(),
   login: {
     jid: "",
     password: "",
@@ -118,6 +124,7 @@ function render(): void {
   const root = byId<HTMLDivElement>("app");
   root.replaceChildren();
   if (state.status === "connected") renderMain(root);
+  else if (state.status === "linking") renderLinking(root);
   else renderLogin(root);
 }
 
@@ -138,6 +145,7 @@ function renderLogin(root: HTMLElement): void {
         </form>
         <p id="login-error" class="form-error" role="alert" hidden></p>
         <p class="login-hint">Ohne Service-Angabe wird <code>_xmpps-client._tcp.&lt;JID-Domain&gt;</code> per SRV gesucht, sonst die JID-Domain auf Port 5223 verwendet. STARTTLS, WebSocket und Legacy-Login sind deaktiviert.</p>
+        ${renderResetForm()}
         <details class="log-panel" open>
           <summary>Verbindungs-Logs</summary>
           <pre id="log-panel"></pre>
@@ -173,24 +181,148 @@ function renderLogin(root: HTMLElement): void {
     event.preventDefault();
     void connect();
   });
+  installResetForm();
   updateLogPanel();
 }
 
-async function connect(): Promise<void> {
+async function connect(reset = false): Promise<void> {
   state.error = null;
   state.busy = true;
   render();
   try {
-    const jid = await xmppService.connect({ ...state.login });
-    state.ownJid = jid;
-    state.status = "connected";
+    const result = await xmppService.connect(reset ? {
+      ...state.login,
+      password: state.resetPassword,
+      resetIdentity: true,
+      resetConfirmation: state.resetConfirmation,
+    } : { ...state.login });
+    state.ownJid = result.jid;
+    state.status = result.status;
     state.login.password = "";
     state.login.recoveryCode = "";
+    if (result.status === "connected") {
+      state.resetPassword = "";
+      state.resetConfirmation = "";
+    }
   } catch (error) {
     state.status = "disconnected";
     state.error = errorMessage(error);
   } finally {
     state.busy = false;
+    render();
+  }
+}
+
+function renderResetForm(): string {
+  return `
+    <details class="reset-panel">
+      <summary>Identität verloren? Reset</summary>
+      <p>Der Reset entfernt alle bisherigen MLS-Geräte. Kontakte sehen die Identitätsänderung; alte MLS-Zustände werden nicht übernommen.</p>
+      <form id="reset-form" class="login-form">
+        <label><span>Frisches Passwort</span><input id="reset-password" type="password" autocomplete="current-password" required /></label>
+        <label><span>Zur Bestätigung RESET eingeben</span><input id="reset-confirmation" autocomplete="off" placeholder="RESET" required /></label>
+        <button id="reset-submit" class="danger-button" type="submit">MLS-Identität zurücksetzen</button>
+      </form>
+    </details>
+  `;
+}
+
+function installResetForm(): void {
+  const form = document.getElementById("reset-form") as HTMLFormElement | null;
+  if (!form) return;
+  const password = byId<HTMLInputElement>("reset-password");
+  const confirmation = byId<HTMLInputElement>("reset-confirmation");
+  const submit = byId<HTMLButtonElement>("reset-submit");
+  password.value = state.resetPassword;
+  confirmation.value = state.resetConfirmation;
+  password.disabled = state.busy;
+  confirmation.disabled = state.busy;
+  submit.disabled = state.busy;
+  password.addEventListener("input", () => { state.resetPassword = password.value; });
+  confirmation.addEventListener("input", () => { state.resetConfirmation = confirmation.value; });
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void connect(true);
+  });
+}
+
+function renderLinking(root: HTMLElement): void {
+  const link = xmppService.deviceLinkState;
+  root.innerHTML = `
+    <main class="login-layout">
+      <section class="login-card">
+        <p class="eyebrow">MLS Device Linking</p>
+        <h1>Gerät verknüpfen</h1>
+        <p>Angemeldet als <strong id="linking-jid"></strong></p>
+        <p id="linking-message"></p>
+        <p id="linking-code-row" class="linking-code-row">Code auf dem Bestandsgerät eingeben: <code id="linking-code" class="linking-code"></code></p>
+        <div class="button-row">
+          <button id="linking-complete" type="button">Zertifikat prüfen und Gerät aktivieren</button>
+          <button id="linking-retry" class="secondary-button" type="button">Status aktualisieren</button>
+          <button id="linking-disconnect" class="secondary-button" type="button">Trennen</button>
+        </div>
+        <p id="login-error" class="form-error" role="alert" hidden></p>
+        ${renderResetForm()}
+      </section>
+    </main>
+  `;
+  byId<HTMLElement>("linking-jid").textContent = state.ownJid;
+  byId<HTMLElement>("linking-message").textContent = link?.message ?? "Geräteanfrage wird vorbereitet…";
+  const codeRow = byId<HTMLParagraphElement>("linking-code-row");
+  codeRow.hidden = !link?.code;
+  byId<HTMLElement>("linking-code").textContent = link?.code ?? "";
+  const complete = byId<HTMLButtonElement>("linking-complete");
+  complete.hidden = !link?.certificateReady;
+  complete.disabled = state.busy;
+  byId<HTMLButtonElement>("linking-retry").disabled = state.busy;
+  byId<HTMLButtonElement>("linking-disconnect").disabled = state.busy;
+  const error = byId<HTMLParagraphElement>("login-error");
+  error.hidden = !state.error;
+  error.textContent = state.error ?? "";
+  complete.addEventListener("click", () => { void completeDeviceLink(); });
+  byId<HTMLButtonElement>("linking-retry").addEventListener("click", () => { void retryDeviceLink(); });
+  byId<HTMLButtonElement>("linking-disconnect").addEventListener("click", () => { void disconnect(); });
+  installResetForm();
+}
+
+async function retryDeviceLink(): Promise<void> {
+  state.error = null;
+  state.busy = true;
+  render();
+  try {
+    await xmppService.retryDeviceLink();
+  } catch (error) {
+    state.error = errorMessage(error);
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+async function completeDeviceLink(): Promise<void> {
+  state.error = null;
+  state.busy = true;
+  render();
+  try {
+    const result = await xmppService.completeDeviceLink();
+    state.ownJid = result.jid;
+    state.status = result.status;
+    state.resetPassword = "";
+    state.resetConfirmation = "";
+  } catch (error) {
+    state.error = errorMessage(error);
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+async function disconnect(): Promise<void> {
+  state.error = null;
+  try {
+    await xmppService.disconnect();
+  } catch (error) {
+    state.error = errorMessage(error);
     render();
   }
 }
@@ -231,6 +363,7 @@ function renderMain(root: HTMLElement): void {
         </form>
       </main>
     </div>
+    <section id="link-requests" class="link-requests" hidden></section>
     <p id="error-banner" class="error-banner" role="alert" hidden></p>
     <details class="log-panel">
       <summary>Logs</summary>
@@ -248,10 +381,7 @@ function renderMain(root: HTMLElement): void {
   renderConversationSection(sections, "mail");
   setupNewConversationForm();
   byId<HTMLButtonElement>("disconnect-button").addEventListener("click", () => {
-    void xmppService.disconnect().catch((error: unknown) => {
-      state.error = errorMessage(error);
-      render();
-    });
+    void disconnect();
   });
   byId<HTMLButtonElement>("mobile-back-button").addEventListener("click", () => {
     state.mobilePanel = "list";
@@ -259,7 +389,85 @@ function renderMain(root: HTMLElement): void {
     render();
   });
   renderActiveConversation();
+  renderLinkRequests();
   updateLogPanel();
+}
+
+function renderLinkRequests(): void {
+  const container = document.getElementById("link-requests");
+  if (!container) return;
+  const requests = xmppService.deviceLinkRequests;
+  container.hidden = requests.length === 0;
+  container.replaceChildren();
+  if (requests.length === 0) return;
+  container.append(element("h2", "section-heading", "Geräteverknüpfung"));
+  for (const request of requests) {
+    const article = element("article", "link-request");
+    article.append(
+      element("h3", "", request.name || request.deviceId),
+      element("p", "", request.deviceId),
+    );
+    if (request.stage === "pending") {
+      const button = element("button", "secondary-button", "Verknüpfung starten");
+      button.addEventListener("click", () => { void beginDeviceApproval(request.deviceId); });
+      article.append(button);
+    } else if (request.stage === "confirm-sent") {
+      article.append(element("p", "", "Bestätigung gesendet. Warte auf die Nonce des neuen Geräts…"));
+    } else {
+      article.append(element("p", "", "Gib den sechsstelligen Code ein, der auf dem neuen Gerät angezeigt wird."));
+      const form = element("form", "login-form");
+      const input = element("input");
+      input.type = "text";
+      input.inputMode = "numeric";
+      input.autocomplete = "off";
+      input.maxLength = 7;
+      input.placeholder = "827 876";
+      input.value = state.approvalCodes.get(request.deviceId) ?? "";
+      input.addEventListener("input", () => {
+        state.approvalCodes.set(request.deviceId, input.value);
+      });
+      const button = element("button", "", "Code prüfen und Gerät freischalten");
+      button.type = "submit";
+      button.disabled = state.busy;
+      form.append(input, button);
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        void approveDevice(request.deviceId);
+      });
+      article.append(form);
+    }
+    container.append(article);
+  }
+}
+
+async function beginDeviceApproval(deviceId: string): Promise<void> {
+  state.error = null;
+  state.busy = true;
+  render();
+  try {
+    await xmppService.beginDeviceApproval(deviceId);
+  } catch (error) {
+    state.error = errorMessage(error);
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+async function approveDevice(deviceId: string): Promise<void> {
+  state.error = null;
+  state.busy = true;
+  render();
+  try {
+    await xmppService.approveDevice(deviceId, state.approvalCodes.get(deviceId) ?? "");
+    state.approvalCodes.delete(deviceId);
+  } catch (error) {
+    state.error = errorMessage(error);
+    state.approvalCodes.delete(deviceId);
+  } finally {
+    state.busy = false;
+    render();
+  }
 }
 
 function renderMailSetup(container: HTMLElement): void {
@@ -628,8 +836,16 @@ xmppService.onStatus((payload) => {
     state.mobilePanel = "list";
     state.composeBody = "";
     state.mailSetup = null;
+    state.approvalCodes.clear();
+    state.resetPassword = "";
+    state.resetConfirmation = "";
   }
   render();
+});
+
+xmppService.onDeviceLink(() => render());
+xmppService.onLinkRequests(() => {
+  if (state.status === "connected") render();
 });
 
 xmppService.onSpaces((spaces) => {

@@ -11,6 +11,14 @@ const identity = {
   certificate: "Y2VydGlmaWNhdGU=",
 };
 
+const pendingLink = {
+  account: "alice@a.example",
+  device_id: "b2c3d4e5f60718293a4b5c6d7e8f90a1",
+  signature_public_key: "c2lnbmF0dXJlLW5ldQ==",
+  commitment: "Y29tbWl0bWVudA==",
+  created_at: 1,
+};
+
 function nativeMock(handler) {
   globalThis.window = {
     __TAURI_INTERNALS__: {
@@ -93,7 +101,7 @@ test("Ein neues MLS-Gerät wird nach der Geräteliste registriert", async () => 
     },
   };
   try {
-    assert.equal(await service.initializeMlsDevice(xmpp), false);
+    assert.deepEqual(await service.initializeMlsDevice(xmpp), { status: "ready", replace: false });
     assert.deepEqual(order, [
       "native:mls_identity",
       "devices",
@@ -126,31 +134,48 @@ test("Aktive und dormante MLS-Geräte werden nicht erneut registriert", async ()
   const service = new XmppService();
   service.account = identity.account;
   try {
-    assert.equal(await service.initializeMlsDevice(requestFor("active")), false);
-    assert.equal(await service.initializeMlsDevice(requestFor("dormant")), true);
+    assert.deepEqual(await service.initializeMlsDevice(requestFor("active")), { status: "ready", replace: false });
+    assert.deepEqual(await service.initializeMlsDevice(requestFor("dormant")), { status: "ready", replace: true });
   } finally {
     delete globalThis.window;
   }
 });
 
-test("Eine vorhandene Server-Identität wird nicht durch eine neue lokale Identität ersetzt", async () => {
+test("Eine vorhandene Server-Identität startet Linking statt einer neuen lokalen Identität", async () => {
   nativeMock(async (command) => {
     if (command === "mls_identity") return null;
+    if (command === "mls_pending_reset") return null;
+    if (command === "mls_pending_link") return null;
+    if (command === "mls_begin_link") return pendingLink;
     throw new Error(`Unerwarteter Befehl ${command}`);
   });
   const service = new XmppService();
   service.account = identity.account;
   const xmpp = {
     iqCaller: {
-      request: async () => xml("iq", { type: "result" },
-        xml("devices", {
-          xmlns: "urn:xmpp:mls:0",
-          "identity-key": "YW5kZXJl",
-        })),
+      request: async (iq) => {
+        const child = iq.getChildElements()[0];
+        if (child.getName() === "devices") {
+          return xml("iq", { type: "result" },
+            xml("devices", {
+              xmlns: "urn:xmpp:mls:0",
+              "identity-key": "YW5kZXJl",
+            }));
+        }
+        if (child.getName() === "register") {
+          assert.equal(child.attrs.device, pendingLink.device_id);
+          assert.equal(child.getChild("certificate", "urn:xmpp:mls:0") == null, true);
+          return xml("iq", { type: "result" },
+            xml("registered", { xmlns: "urn:xmpp:mls:0", status: "pending" }));
+        }
+        throw new Error(`Unerwarteter IQ ${child.getName()}`);
+      },
     },
   };
   try {
-    await assert.rejects(service.initializeMlsDevice(xmpp), /Device-Linking oder Recovery/);
+    assert.deepEqual(await service.initializeMlsDevice(xmpp), { status: "linking" });
+    assert.equal(service.deviceLinkState.deviceId, pendingLink.device_id);
+    assert.equal(service.deviceLinkState.certificateReady, false);
   } finally {
     delete globalThis.window;
   }
