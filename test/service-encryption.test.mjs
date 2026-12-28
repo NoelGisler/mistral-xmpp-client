@@ -103,10 +103,15 @@ test("Offene und private Channels verwenden ihre unterschiedlichen MLS-Groups", 
 
 test("Pending Proposals werden vor dem Verschlüsseln committed", async () => {
   const order = [];
+  const logWrites = [];
   let confirmEpoch;
   let commitRequest;
   nativeMock(async (command, args) => {
     order.push(command);
+    if (command === "logging_write") {
+      logWrites.push(args);
+      return;
+    }
     if (command === "mls_group_state") return groupState;
     if (command === "mls_has_pending_proposals") return true;
     if (command === "mls_commit_pending") {
@@ -138,11 +143,17 @@ test("Pending Proposals werden vor dem Verschlüsseln committed", async () => {
     "mls_group_state",
     "mls_has_pending_proposals",
     "mls_commit_pending",
+    "logging_write",
     "iq-commit",
     "mls_confirm_commit",
     "mls_encrypt_application",
     "send",
   ]);
+  assert.deepEqual(logWrites, [{
+    level: "DEBUG",
+    message: "IQ set commit -> bob@b.example",
+  }]);
+  assert.doesNotMatch(JSON.stringify(logWrites), /Hallo|Y29tbWl0|<iq/);
   delete globalThis.window;
 });
 

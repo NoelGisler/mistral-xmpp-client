@@ -69,7 +69,16 @@ Der veröffentlichte Mail-Topics-Testvektor wird in den Tests vollständig gepr�
 - `src/protocols/recovery.ts`: Recovery-Code-Format, HKDF-IDs und XML.
 - `src/direct-tls-connection.ts`: xmpp.js-Adapter für den nativen Socket.
 - `src/tauri.ts`: typisierte native Invoke-Brücke.
+- `src/logger.ts` und `src-tauri/src/logging.rs`: bereinigte Frontend-/Native-Ereignisse, In-App-Puffer und persistente Logdatei.
 - `src-tauri/crates/xmpp-core/`: unabhängiger Rust-Kern für Transport, Identitäten, persistenten State und OpenMLS.
+
+## Verbindungs-Logs
+
+Die Login-Ansicht zeigt **Verbindungs-Logs**, die Hauptansicht einen einklappbaren Bereich **Logs**. Dort steht auch der genaue Pfad der Logdatei. Die wichtigsten Verbindungsphasen, Direct-TLS-Ziele und IQ-Metadaten (Typ, Kind und Ziel, keine Stanza-Inhalte) werden erfasst.
+
+- Persistente Datei: **`app_log_dir/xmpp-client.log`**, im Anhang-Modus ohne Rotation. Falls Tauri kein Log-Verzeichnis meldet, wird **`app_data_dir/xmpp-client.log`** verwendet.
+- Das In-App-Panel hält die letzten **1.000 Ereignisse**; die Datei bleibt über Neustarts erhalten.
+- Passwörter, Recovery-Codes, Tokens, private Schlüssel sowie Nachrichten-/Stanza-Inhalte werden nicht protokolliert. Erkannte Secret-Zuweisungen, Private-Key-Blöcke und XML werden entfernt, Zeilenumbrüche bereinigt und einzelne Meldungen auf 4.000 Zeichen begrenzt.
 
 ## Entwicklung und Prüfungen
 
@@ -86,8 +95,9 @@ npm run tauri dev
 
 Aktueller Stand:
 
-- `npm test`: **47 Tests bestanden**, einschließlich Transportauswahl über den echten xmpp.js-Connect-Pfad, SRV-Autodetect, OpenPGP-Roundtrips, veröffentlichter Mail-Vektoren, Receipt-Regeln, Space-Routing und Replay-Ablehnung.
+- `npm test`: **51 Tests bestanden**, einschließlich Transportauswahl über den echten xmpp.js-Connect-Pfad, SRV-Autodetect, OpenPGP-Roundtrips, veröffentlichter Mail-Vektoren, Receipt-Regeln, Space-Routing, Replay-Ablehnung und Logging-Schutzregeln.
 - Rust-Core: **14 Tests bestanden** mit echten OpenMLS-Operationen, Mail-State-Persistenz und SRV-Auswahl-/Fallback-Tests.
+- Logging-Modul: **2 Tests bestanden** für bereinigte Einträge und appendierendes Dateilogging.
 - `npm run build`: TypeScript und Vite-Produktionsbuild bestanden.
 
 ### Android und iOS
