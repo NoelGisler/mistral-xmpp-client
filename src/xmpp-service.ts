@@ -59,7 +59,7 @@ import {
   type GroupLogEntry,
   type SpaceListEntry,
 } from "./protocols/groups.js";
-import { isTauri, native } from "./tauri.js";
+import { isTauri, native, type DeviceIdentity } from "./tauri.js";
 import { MailService, type MailSetupChallenge } from "./mail-service.js";
 import { logError, logLine } from "./logger.js";
 
@@ -107,6 +107,11 @@ export interface ConnectionStatusPayload {
 type MlsInitialization =
   | { status: "ready"; replace: boolean }
   | { status: "linking" };
+
+type MlsDeviceList = {
+  identityKey: string | null;
+  devices: MlsDeviceListEntry[];
+};
 
 type XmppClient = ReturnType<typeof client> & any;
 type StatusListener = (payload: ConnectionStatusPayload) => void;
@@ -634,7 +639,7 @@ export class XmppService {
   }
 
   private async handleDeviceLinkStanza(xmpp: XmppClient, stanza: Element): Promise<boolean> {
-    if (!this.isOwnDeviceHeadline(stanza)) return false;
+    if (!this.isOwnDeviceNotification(stanza)) return false;
     if (mlsChild(stanza, "devices")) {
       await this.handleDeviceListNotification(stanza);
       return true;
@@ -652,19 +657,18 @@ export class XmppService {
     return false;
   }
 
-  private isOwnDeviceHeadline(stanza: Element): boolean {
-    return stanza.attrs.type === "headline" &&
-      bareJid(stanza.attrs.from ?? "") === this.account &&
-      fullJid(stanza.attrs.to ?? "") === fullJid(this.ownJid) &&
+  private isOwnDeviceNotification(stanza: Element): boolean {
+    const to = stanza.attrs.to?.trim();
+    return bareJid(stanza.attrs.from ?? "") === this.account &&
+      (!to || bareJid(to) === this.account) &&
       !stanza.getChild("forwarded", "urn:xmpp:forward:0");
   }
 
-  private async handleDeviceListNotification(stanza: Element): Promise<void> {
-    const deviceList = parseDeviceList(stanza);
-    const localIdentity = await native.mlsIdentity(this.account).catch(() => null);
+  private syncLinkRequests(deviceList: MlsDeviceList, localIdentity: DeviceIdentity | null): boolean {
+    if (!localIdentity || deviceList.identityKey !== localIdentity.identity_public_key) return false;
     const pendingIds = new Set<string>();
     for (const device of deviceList.devices) {
-      if (device.status !== "pending" || device.id === localIdentity?.device_id) continue;
+      if (device.status !== "pending" || device.id === localIdentity.device_id) continue;
       if (!device.signatureKey || !device.signatureScheme || !device.commitment) continue;
       pendingIds.add(device.id);
       const previous = this.linkRequests.get(device.id);
@@ -681,6 +685,13 @@ export class XmppService {
     for (const deviceId of this.linkRequests.keys()) {
       if (!pendingIds.has(deviceId)) this.linkRequests.delete(deviceId);
     }
+    return true;
+  }
+
+  private async handleDeviceListNotification(stanza: Element): Promise<void> {
+    const deviceList = parseDeviceList(stanza);
+    const localIdentity = await native.mlsIdentity(this.account).catch(() => null);
+    this.syncLinkRequests(deviceList, localIdentity);
     if (this.deviceLink) {
       if (deviceList.identityKey && deviceList.identityKey !== this.linkIdentityKey) {
         throw new Error("Die Identity-Keys der Geräteverknüpfung stimmen nicht überein.");
@@ -993,6 +1004,7 @@ export class XmppService {
       buildDevicesRequest(localIdentity?.device_id),
     );
     const deviceList = parseDeviceList(response);
+    if (this.syncLinkRequests(deviceList, localIdentity)) this.emitLinkRequests();
     if (deviceList.identityKey) {
       if (!localIdentity || deviceList.identityKey !== localIdentity.identity_public_key) {
         const pendingReset = await native.mlsPendingReset(this.account);

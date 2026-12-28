@@ -103,7 +103,7 @@ npm run tauri dev
 
 Aktueller Stand:
 
-- `npm test`: **63 Tests bestanden**, einschließlich Transportauswahl über den echten xmpp.js-Connect-Pfad, SRV-Autodetect, MLS-Geräteregistrierung, Device-Linking, Reset-Abläufen, OpenPGP-Roundtrips, veröffentlichter Mail-Vektoren, Receipt-Regeln, Space-Routing, Replay-Ablehnung und Logging-Schutzregeln.
+- `npm test`: **65 Tests bestanden**, einschließlich Transportauswahl über den echten xmpp.js-Connect-Pfad, SRV-Autodetect, MLS-Geräteregistrierung, Device-Linking, Reset-Abläufen, OpenPGP-Roundtrips, veröffentlichter Mail-Vektoren, Receipt-Regeln, Space-Routing, Replay-Ablehnung und Logging-Schutzregeln.
 - Rust-Core: **18 Tests bestanden** mit echten OpenMLS-Operationen, Zwei-Geräte-Linking, transaktionalem Reset, Mail-State-Persistenz und SRV-Auswahl-/Fallback-Tests.
 - Logging-Modul: **2 Tests bestanden** für bereinigte Einträge und appendierendes Dateilogging.
 - `npm run build`: TypeScript und Vite-Produktionsbuild bestanden.
