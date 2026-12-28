@@ -26,6 +26,7 @@ Ein plattformübergreifender XMPP-Client mit **Tauri 2**, **TypeScript**, **Open
 - OpenMLS mit verpflichtender Ciphersuite **0x0001** (`MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`).
 - Ed25519-Account- und Device-Keys, Device-Zertifikate in LeafNode-Extension **0xF5A1**, `xmpp_conversation` in GroupContext-Extension **0xF5A0**.
 - Persistenter OpenMLS-SQLite-Store für Identitäten, Konversationen, Deduplizierung und External-Join-Metadaten.
+- Device-Liste und Erstregistrierung vor dem KeyPackage-Publish; aktive Geräte werden nicht erneut registriert, dormante Geräte mit `replace='true'` reaktiviert. Vorhandene fremde Identitäten werden nicht überschrieben.
 - Direkte Chats, Self-Chats und Spaces verwenden weiterhin MLS. Mail Topics verwenden dagegen ausschließlich OpenPGP und keinen MLS-Envelope.
 - Group-Erstellung, Welcome-Join, Pending Proposals, Commits und External Commits; Commit-Freigabe erst nach passendem `<committed/>` und geprüfter Epoche.
 - XEP-0420-Envelopes ohne äußere Body-/Subject-/Thread-Inhalte, StanzaBinding und kein Plaintext-Fallback.
@@ -86,7 +87,7 @@ npm run tauri dev
 
 Aktueller Stand:
 
-- `npm test`: **47 Tests bestanden**, einschließlich Transportauswahl über den echten xmpp.js-Connect-Pfad, SRV-Autodetect, OpenPGP-Roundtrips, veröffentlichter Mail-Vektoren, Receipt-Regeln, Space-Routing und Replay-Ablehnung.
+- `npm test`: **51 Tests bestanden**, einschließlich Transportauswahl über den echten xmpp.js-Connect-Pfad, SRV-Autodetect, MLS-Geräteregistrierung, OpenPGP-Roundtrips, veröffentlichter Mail-Vektoren, Receipt-Regeln, Space-Routing und Replay-Ablehnung.
 - Rust-Core: **14 Tests bestanden** mit echten OpenMLS-Operationen, Mail-State-Persistenz und SRV-Auswahl-/Fallback-Tests.
 - `npm run build`: TypeScript und Vite-Produktionsbuild bestanden.
 

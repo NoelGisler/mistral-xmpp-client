@@ -9,10 +9,13 @@ import {
 } from "../.test-dist/protocols/envelope.js";
 import {
   buildCommit,
+  buildDevicesRequest,
   buildPublish,
+  buildRegister,
   encryptedPayload,
   isMlsControlStanza,
   mlsControlChildren,
+  parseDeviceList,
 } from "../.test-dist/protocols/mls.js";
 import {
   buildCreateSpace,
@@ -112,6 +115,30 @@ test("DS-Kontrollstanzas und KeyPackages behalten ihre MLS-Form", () => {
   const commit = buildCommit({ epoch: 4, handshake: "commit", welcome: "welcome", groupInfo: "info" }, "bob@example.org");
   assert.equal(commit.attrs.epoch, "4");
   assert.equal(commit.getChild("welcome-message", "urn:xmpp:mls:0").getText(), "welcome");
+});
+
+test("MLS-Geräteliste und Erstregistrierung gehen dem KeyPackage-Publish voran", () => {
+  const deviceId = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+  const identity = {
+    device_id: deviceId,
+    identity_public_key: "aWRlbnRpdHk=",
+    certificate: "Y2VydGlmaWNhdGU=",
+  };
+  assert.equal(buildDevicesRequest().attrs.device, undefined);
+  assert.equal(buildDevicesRequest(deviceId).attrs.device, deviceId);
+  const register = buildRegister(identity, "Phone");
+  assert.equal(register.attrs.device, deviceId);
+  assert.equal(register.attrs.name, "Phone");
+  assert.equal(register.attrs["identity-key"], identity.identity_public_key);
+  assert.equal(register.getChild("certificate", "urn:xmpp:mls:0").getText(), identity.certificate);
+
+  const list = parseDeviceList(xml("iq", { type: "result" },
+    xml("devices", { xmlns: "urn:xmpp:mls:0", "identity-key": identity.identity_public_key },
+      xml("device", { id: deviceId, status: "active", name: "Phone" }))));
+  assert.equal(list.identityKey, identity.identity_public_key);
+  assert.deepEqual(list.devices, [{ id: deviceId, status: "active", name: "Phone" }]);
+  const publish = buildPublish(deviceId, [{ message: "package" }], true);
+  assert.equal(publish.attrs.replace, "true");
 });
 
 test("Space-Listen enthalten Channels und private Audiences", () => {
