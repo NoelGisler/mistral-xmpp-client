@@ -103,4 +103,13 @@ export const native = {
     nativeInvoke<string>("mls_encrypt_application", { account, conversationJid, envelopeXml, stanzaId }),
   mlsGroupState: (account: string, conversationJid: string) =>
     nativeInvoke<GroupData>("mls_group_state", { account, conversationJid }),
+  mailKeyLoad: (account: string) => nativeInvoke<string | null>("mail_key_load", { account }),
+  mailKeySave: (account: string, privateKey: string) =>
+    nativeInvoke<void>("mail_key_save", { account, privateKey }),
+  recoveryCodeLoad: (account: string) => nativeInvoke<string | null>("recovery_code_load", { account }),
+  recoveryCodeSave: (account: string, recoveryCode: string) =>
+    nativeInvoke<void>("recovery_code_save", { account, recoveryCode }),
+  mailCursorLoad: (account: string) => nativeInvoke<string | null>("mail_cursor_load", { account }),
+  mailCursorSave: (account: string, cursor: string) =>
+    nativeInvoke<void>("mail_cursor_save", { account, cursor }),
 };

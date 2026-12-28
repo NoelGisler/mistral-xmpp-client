@@ -49,6 +49,12 @@ pub fn run() {
             mls_process_message,
             mls_encrypt_application,
             mls_group_state,
+            mail_key_load,
+            mail_key_save,
+            recovery_code_load,
+            recovery_code_save,
+            mail_cursor_load,
+            mail_cursor_save,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -313,6 +319,64 @@ fn mls_group_state(
     conversation_jid: String,
 ) -> Result<GroupData, String> {
     with_mls(&state, |mls| mls.group_state(&conversation_jid, &account))
+}
+
+#[tauri::command]
+fn mail_key_load(
+    state: tauri::State<'_, AppState>,
+    account: String,
+) -> Result<Option<String>, String> {
+    with_mls(&state, |mls| mls.identities().load_mail_key(&account))
+}
+
+#[tauri::command]
+fn mail_key_save(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    private_key: String,
+) -> Result<(), String> {
+    with_mls(&state, |mls| {
+        mls.identities().save_mail_key(&account, &private_key)
+    })
+}
+
+#[tauri::command]
+fn recovery_code_load(
+    state: tauri::State<'_, AppState>,
+    account: String,
+) -> Result<Option<String>, String> {
+    with_mls(&state, |mls| mls.identities().load_recovery_code(&account))
+}
+
+#[tauri::command]
+fn recovery_code_save(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    recovery_code: String,
+) -> Result<(), String> {
+    with_mls(&state, |mls| {
+        mls.identities()
+            .save_recovery_code(&account, &recovery_code)
+    })
+}
+
+#[tauri::command]
+fn mail_cursor_load(
+    state: tauri::State<'_, AppState>,
+    account: String,
+) -> Result<Option<String>, String> {
+    with_mls(&state, |mls| mls.identities().load_mailbox_cursor(&account))
+}
+
+#[tauri::command]
+fn mail_cursor_save(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    cursor: String,
+) -> Result<(), String> {
+    with_mls(&state, |mls| {
+        mls.identities().save_mailbox_cursor(&account, &cursor)
+    })
 }
 
 fn with_mls<T>(

@@ -1,5 +1,5 @@
 import xml, { Element, Parser } from "@xmpp/xml";
-import { bareJid, normalizeSubject, type ConversationKind } from "../messages.js";
+import { bareJid, fullJid, normalizeSubject, type ConversationKind } from "../messages.js";
 
 export const SCE_NAMESPACE = "urn:xmpp:sce:1";
 export const EME_NAMESPACE = "urn:xmpp:eme:0";
@@ -12,16 +12,19 @@ export interface EnvelopeContent {
   subject?: string;
   thread?: string;
   timestamp: string;
-  kind: ConversationKind;
+  kind: Exclude<ConversationKind, "mail">;
 }
 
 export function buildEnvelope(input: EnvelopeContent): string {
+  if ((input.kind as ConversationKind) === "mail") throw new Error("Mail Topics verwendet OpenPGP und keinen MLS-Envelope.");
   const from = bareJid(input.from);
-  const to = bareJid(input.to);
-  if (!from || !to) throw new Error("Envelope benötigt Absender und Empfänger als Bare JID.");
+  const to = input.kind === "group" ? fullJid(input.to) : bareJid(input.to);
+  if (!from || !to) throw new Error("Envelope benötigt Absender und Empfänger.");
+  if (input.kind === "group" && !to.includes("/")) {
+    throw new Error("Ein Space-Envelope benötigt die volle Channel-JID.");
+  }
   if (!input.body.trim()) throw new Error("Eine Nachricht darf nicht leer sein.");
   const subject = normalizeSubject(input.subject ?? "");
-  if (input.kind === "mail" && !subject) throw new Error("Mail benötigt ein Subject.");
   const content = [
     xml("body", { xmlns: "jabber:client" }, input.body),
     ...(subject ? [xml("subject", { xmlns: "jabber:client" }, subject)] : []),
@@ -39,15 +42,16 @@ export function buildEnvelope(input: EnvelopeContent): string {
 
 export function parseEnvelope(
   xmlText: string,
-  conversationKind: ConversationKind = "direct",
-  messageType?: string,
+  conversationKind: Exclude<ConversationKind, "mail"> = "direct",
 ): EnvelopeContent {
+  if ((conversationKind as ConversationKind) === "mail") throw new Error("Mail Topics verwendet OpenPGP und keinen MLS-Envelope.");
   const envelope = parseXmlElement(xmlText);
   if (!envelope || envelope.getName() !== "envelope" || envelope.getNS() !== SCE_NAMESPACE) {
     throw new Error("Ungültiger XEP-0420-Envelope.");
   }
   const from = bareJid(envelope.getChild("from", SCE_NAMESPACE)?.attrs.jid ?? "");
-  const to = bareJid(envelope.getChild("to", SCE_NAMESPACE)?.attrs.jid ?? "");
+  const rawTo = envelope.getChild("to", SCE_NAMESPACE)?.attrs.jid ?? "";
+  const to = conversationKind === "group" ? fullJid(rawTo) : bareJid(rawTo);
   const timestamp = envelope.getChild("time", SCE_NAMESPACE)?.attrs.stamp ?? "";
   const content = envelope.getChild("content", SCE_NAMESPACE);
   const body = content?.getChildText("body", "jabber:client") ?? "";
@@ -56,14 +60,11 @@ export function parseEnvelope(
   if (!from || !to || !timestamp || !body.trim()) {
     throw new Error("Envelope enthält nicht alle Pflichtangaben.");
   }
+  if (conversationKind === "group" && !to.includes("/")) {
+    throw new Error("Ein Space-Envelope benötigt die volle Channel-JID.");
+  }
   if (Number.isNaN(Date.parse(timestamp))) throw new Error("Envelope-Zeit ist ungültig.");
   const normalizedSubject = normalizeSubject(subject ?? "");
-  if (conversationKind === "mail" && !normalizedSubject) {
-    throw new Error("Mail-Envelope benötigt ein Subject.");
-  }
-  const mailType = messageType === undefined
-    ? conversationKind !== "group"
-    : ["normal", "mail"].includes(messageType.toLowerCase());
   return {
     from,
     to,
@@ -71,13 +72,7 @@ export function parseEnvelope(
     subject: normalizedSubject || undefined,
     thread: thread || undefined,
     timestamp,
-    kind: conversationKind === "group"
-      ? "group"
-      : normalizedSubject && mailType
-        ? "mail"
-        : conversationKind === "mail"
-          ? "mail"
-          : "direct",
+    kind: conversationKind,
   };
 }
 
@@ -113,9 +108,13 @@ export function buildEncryptedMessage(input: {
   if (input.id.trim().length === 0 || !input.ciphertext) {
     throw new Error("Verschlüsselte Nachricht benötigt ID und Ciphertext.");
   }
+  const to = input.type === "groupchat" ? fullJid(input.to) : bareJid(input.to);
+  if (input.type === "groupchat" && !to.includes("/")) {
+    throw new Error("Eine Space-Nachricht benötigt eine volle Channel-JID.");
+  }
   const stanza = xml(
     "message",
-    { id: input.id, to: bareJid(input.to), type: input.type },
+    { id: input.id, to, type: input.type },
     xml("encrypted", { xmlns: MLS_NAMESPACE }, input.ciphertext),
     xml("encryption", { xmlns: EME_NAMESPACE, namespace: MLS_NAMESPACE, name: "MLS" }),
     xml("store", { xmlns: "urn:xmpp:hints" }),

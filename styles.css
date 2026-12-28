@@ -617,6 +617,87 @@ button:hover:not(:disabled) {
   font-style: italic;
 }
 
+.mail-setup-panel {
+  display: grid;
+  gap: 10px;
+  margin: 10px;
+  padding: 12px;
+  border: 1px solid #155e75;
+  border-radius: 10px;
+  background: rgb(8 145 178 / 7%);
+  color: #94a3b8;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.mail-setup-panel h2,
+.mail-setup-panel p {
+  margin: 0;
+}
+
+.recovery-code {
+  display: block;
+  padding: 10px;
+  border-radius: 8px;
+  background: #111827;
+  color: #a5f3fc;
+  font-size: 15px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.recovery-confirmation {
+  display: flex;
+  align-items: center;
+}
+
+.recovery-confirmation input {
+  width: auto;
+}
+
+.space-group {
+  padding: 6px;
+}
+
+.space-title,
+.channel-category {
+  margin: 6px 8px;
+  color: #cbd5e1;
+  font-size: 13px;
+}
+
+.channel-category {
+  color: #64748b;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+
+.side-letter-warning,
+.gap-warning,
+.edited-marker {
+  margin: 6px 0;
+  color: #fbbf24;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.message-body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.message-reactions {
+  margin-top: 8px;
+  color: #94a3b8;
+  font-size: 12px;
+}
+
+#new-recipients-label {
+  grid-column: 1 / -1;
+}
+
 ::-webkit-scrollbar {
   width: 8px;
 }

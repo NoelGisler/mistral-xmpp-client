@@ -3,6 +3,7 @@ import xml, { Element } from "@xmpp/xml";
 import { DirectTlsConnection } from "./direct-tls-connection.js";
 import {
   bareJid,
+  fullJid,
   createOutgoingMessage,
   normalizeSendMessageInput,
   type ChatMessage,
@@ -29,18 +30,26 @@ import {
   mlsControlChildren,
 } from "./protocols/mls.js";
 import {
+  buildCreateSpace,
   buildGapQuery,
-  buildGroupsRequest,
   buildPositionRequest,
   buildReadPosition,
+  buildSpacesRequest,
+  buildSpaceStateRequest,
+  channelAddress,
   GROUPS_NAMESPACE,
   GroupSequenceTracker,
-  parseGroupList,
+  normalizeChannelJid,
+  parseCreatedSpace,
   parseGroupLogEntry,
   parsePositions,
-  type GroupListEntry,
+  parseSpaceList,
+  parseSpaceState,
+  type GroupLogEntry,
+  type SpaceListEntry,
 } from "./protocols/groups.js";
 import { isTauri, native } from "./tauri.js";
+import { MailService, type MailSetupChallenge } from "./mail-service.js";
 
 export type ConnectionStatus = "disconnected" | "connecting" | "connected";
 
@@ -50,6 +59,8 @@ export interface ConnectOptions {
   service: string;
   resource?: string;
   caCertificatePem?: string;
+  recoveryCode?: string;
+  mailService?: string;
 }
 
 export interface ConnectionStatusPayload {
@@ -61,10 +72,13 @@ type XmppClient = ReturnType<typeof client> & any;
 type StatusListener = (payload: ConnectionStatusPayload) => void;
 type MessageListener = (message: IncomingMessage) => void;
 type ErrorListener = (message: string) => void;
+type SpaceListener = (spaces: SpaceListEntry[]) => void;
 
 type Route = {
   key: string;
   conversationJid: string;
+  channelJid: string | null;
+  logJid: string | null;
   directPeer: string | null;
   kind: "direct" | "group";
   dsJid: string;
@@ -84,11 +98,11 @@ export class XmppService {
   private statusListeners = new Set<StatusListener>();
   private messageListeners = new Set<MessageListener>();
   private errorListeners = new Set<ErrorListener>();
+  private spaceListeners = new Set<SpaceListener>();
   private ownPlaintext = new Map<string, ChatMessage>();
   private sequences = new GroupSequenceTracker();
-  private knownGroups = new Map<string, GroupListEntry>();
-  private groupListLoaded = false;
-  private groupListVersion: number | undefined;
+  private knownSpaces = new Map<string, SpaceListEntry>();
+  private spaceListLoaded = false;
   private pendingRemoteCommits = new Set<string>();
   private commitChains = new Map<string, Promise<void>>();
   private gapRequests = new Map<string, number>();
@@ -97,6 +111,11 @@ export class XmppService {
   private lastPositionSent = 0;
   private activeGroup: string | null = null;
   private stanzaQueue: Promise<void> = Promise.resolve();
+  private mail: MailService;
+
+  constructor() {
+    this.mail = this.makeMailService();
+  }
 
   onStatus(listener: StatusListener): () => void {
     this.statusListeners.add(listener);
@@ -111,6 +130,34 @@ export class XmppService {
   onError(listener: ErrorListener): () => void {
     this.errorListeners.add(listener);
     return () => this.errorListeners.delete(listener);
+  }
+
+  onSpaces(listener: SpaceListener): () => void {
+    this.spaceListeners.add(listener);
+    return () => this.spaceListeners.delete(listener);
+  }
+
+  get mailReady(): boolean {
+    return this.mail.ready;
+  }
+
+  get mailService(): string | undefined {
+    return this.mail.service;
+  }
+
+  async prepareMailSetup(recoveryCode?: string): Promise<MailSetupChallenge> {
+    this.requireConnection();
+    return this.mail.prepareSetup(recoveryCode);
+  }
+
+  async completeMailSetup(challenge: MailSetupChallenge, recoveryCode?: string): Promise<void> {
+    this.requireConnection();
+    await this.mail.completeSetup(challenge, recoveryCode);
+  }
+
+  async markMailRead(topic: string, entryId: string, side?: string): Promise<void> {
+    this.requireConnection();
+    await this.mail.markRead(topic, entryId, side);
   }
 
   async connect(options: ConnectOptions): Promise<string> {
@@ -139,6 +186,7 @@ export class XmppService {
     } as any);
     this.xmpp = xmpp;
     this.account = account;
+    this.mail = this.makeMailService();
     xmpp.transports.splice(0, xmpp.transports.length, DirectTlsConnection);
     installModernSendGuard(xmpp);
 
@@ -167,7 +215,11 @@ export class XmppService {
       this.ownJid = xmpp.jid?.toString?.() || this.ownJid || account;
       this.account = bareJid(this.ownJid || account);
       await this.publishKeyPackages(xmpp);
-      await this.requestGroupList(xmpp);
+      await this.requestSpaceList(xmpp);
+      await this.mail.initialize(options.recoveryCode, options.mailService).catch((error: unknown) => {
+        this.emitError(errorMessage(error));
+        return false;
+      });
       this.emitStatus({ status: "connected", jid: this.ownJid });
       return this.ownJid;
     } catch (error) {
@@ -190,8 +242,9 @@ export class XmppService {
     this.account = "";
     this.activeGroup = null;
     this.ownPlaintext.clear();
-    this.knownGroups.clear();
-    this.groupListLoaded = false;
+    this.knownSpaces.clear();
+    this.spaceListLoaded = false;
+    this.mail = this.makeMailService();
     this.pendingRemoteCommits.clear();
     this.commitChains.clear();
     this.stanzaQueue = Promise.resolve();
@@ -203,23 +256,24 @@ export class XmppService {
   }
 
   setActiveGroup(jid: string | null): void {
-    this.activeGroup = jid ? bareJid(jid) : null;
+    this.activeGroup = jid ? normalizeChannelJid(jid) : null;
   }
 
   async markDisplayed(jid: string, seq: number): Promise<void> {
     const xmpp = this.requireConnection();
-    const group = bareJid(jid);
-    const delivered = this.sequences.position(group);
+    const route = await this.makeGroupRoute(jid);
+    const delivered = this.sequences.position(route.logJid!);
     if (delivered < seq || seq < 1) return;
-    await this.sendPosition(xmpp, group, delivered, seq);
+    await this.sendPosition(xmpp, route, delivered, seq);
   }
 
   async sendMessage(input: SendMessageInput): Promise<ChatMessage> {
     const xmpp = this.requireConnection();
     const normalized = normalizeSendMessageInput(input);
-    const to = bareJid(normalized.to);
-    const directPeer = normalized.kind === "group" ? null : to;
-    const route = await this.makeRoute(to, directPeer);
+    const kind = normalized.kind;
+    if (kind === "mail") return this.mail.send(normalized);
+    const to = kind === "group" ? normalizeChannelJid(normalized.to) : bareJid(normalized.to);
+    const route = kind === "group" ? await this.makeGroupRoute(to) : await this.makeDirectRoute(to);
     await this.ensureConversation(xmpp, route);
     if (this.pendingRemoteCommits.has(route.key)) {
       throw new Error("Ein fremder Commit wartet auf <committed/>.");
@@ -233,18 +287,18 @@ export class XmppService {
       to,
       body: normalized.body,
       subject: normalized.subject,
-      thread: normalized.kind === "mail" ? normalized.subject : undefined,
       timestamp,
-      kind: normalized.kind,
+      kind,
     });
     const ciphertext = await native.mlsEncrypt(this.account, route.conversationJid, envelope, id);
     const stanza = buildEncryptedMessage({
       id,
       to,
-      type: normalized.kind === "group" ? "groupchat" : normalized.kind === "mail" ? "normal" : "chat",
+      type: kind === "group" ? "groupchat" : "chat",
       ciphertext,
     });
     const outgoing = createOutgoingMessage(normalized, this.ownJid, id, timestamp);
+    outgoing.channelJid = kind === "group" ? to : undefined;
     this.rememberOwnPlaintext(outgoing);
     try {
       await xmpp.send(stanza);
@@ -255,38 +309,102 @@ export class XmppService {
     return outgoing;
   }
 
+  async createSpace(input: {
+    service: string;
+    name: string;
+    members: string[];
+    channelName?: string;
+  }): Promise<SpaceListEntry> {
+    const xmpp = this.requireConnection();
+    const response = await this.iqRequest(xmpp, "set", buildCreateSpace(input));
+    const created = parseCreatedSpace(response);
+    const entry: SpaceListEntry = {
+      jid: created.jid,
+      status: "member",
+      name: input.name.trim(),
+      version: created.version,
+      channels: created.channels,
+    };
+    this.knownSpaces.set(entry.jid, entry);
+    this.emitSpaces();
+    return entry;
+  }
+
   private requireConnection(): XmppClient {
     if (!this.xmpp || !this.account) throw new Error("Es besteht keine XMPP-Verbindung.");
     return this.xmpp;
   }
 
-  private async makeRoute(conversationJid: string, directPeer: string | null): Promise<Route> {
-    const jid = bareJid(conversationJid);
-    const peer = directPeer ? bareJid(directPeer) : null;
-    if (!jid) throw new Error("Eine Gesprächs-JID ist erforderlich.");
-    const dsJid = peer ? await directDsJid(this.account, peer) : jid;
+  private async makeDirectRoute(peerJid: string): Promise<Route> {
+    const peer = bareJid(peerJid);
+    if (!peer) throw new Error("Eine Gesprächs-JID ist erforderlich.");
+    const dsJid = await directDsJid(this.account, peer);
     return {
-      key: `${this.account}|${jid}`,
-      conversationJid: jid,
+      key: `${this.account}|${peer}`,
+      conversationJid: peer,
+      channelJid: null,
+      logJid: null,
       directPeer: peer,
-      kind: peer ? "direct" : "group",
+      kind: "direct",
       dsJid,
     };
   }
 
+  private async makeGroupRoute(channelJid: string): Promise<Route> {
+    const channel = normalizeChannelJid(channelJid);
+    const spaceJid = bareJid(channel);
+    const channelId = channel.slice(channel.indexOf("/") + 1);
+    const space = this.knownSpaces.get(spaceJid);
+    const description = space?.channels.find((candidate) => candidate.id === channelId);
+    if (!space || space.status !== "member" || !description) {
+      throw new Error("Unbekannter Space oder Channel.");
+    }
+    const conversationJid = description.private ? channel : spaceJid;
+    return {
+      key: `${this.account}|${conversationJid}`,
+      conversationJid,
+      channelJid: channel,
+      logJid: conversationJid,
+      directPeer: null,
+      kind: "group",
+      dsJid: conversationJid,
+    };
+  }
+
   private async routeFor(stanza: Element): Promise<Route> {
-    const from = bareJid(stanza.attrs.from ?? "");
+    const from = fullJid(stanza.attrs.from ?? "");
+    const bareFrom = bareJid(from);
     const to = bareJid(stanza.attrs.to ?? "");
     const type = stanza.attrs.type ?? "normal";
     const entry = parseGroupLogEntry(stanza);
-    if (type === "groupchat" || entry || this.knownGroups.has(from)) {
-      return this.makeRoute(from, null);
+    if (type === "groupchat" || entry || this.knownSpaces.has(bareFrom)) {
+      if (from.includes("/")) {
+        const route = await this.makeGroupRoute(from);
+        const privateChannel = route.conversationJid === route.channelJid;
+        if (entry && (entry.log === "channel") !== privateChannel) {
+          throw new Error("Entry-Log passt nicht zum privaten oder offenen Channel.");
+        }
+        return route;
+      }
+      const space = this.knownSpaces.get(bareFrom);
+      if (!space || space.status !== "member" || entry?.log === "channel") {
+        throw new Error("Ungültige Space-Control-Stanza.");
+      }
+      return {
+        key: `${this.account}|${bareFrom}`,
+        conversationJid: bareFrom,
+        channelJid: null,
+        logJid: bareFrom,
+        directPeer: null,
+        kind: "group",
+        dsJid: bareFrom,
+      };
     }
     const withElement = mlsControlChildren(stanza).find((child: Element) => child.attrs.with);
     const withJid = bareJid(withElement?.attrs.with ?? "");
-    if (withJid) return this.makeRoute(withJid, withJid);
-    const peer = from === this.account ? to : from;
-    return this.makeRoute(peer, peer);
+    if (withJid) return this.makeDirectRoute(withJid);
+    const peer = bareFrom === this.account ? to : bareFrom;
+    return this.makeDirectRoute(peer);
   }
 
   private async ensureConversation(xmpp: XmppClient, route: Route): Promise<void> {
@@ -411,9 +529,10 @@ export class XmppService {
 
   private async handleMessage(xmpp: XmppClient, stanza: Element): Promise<void> {
     if (stanza.attrs.type === "error") return;
-    const groupList = stanza.getChild("groups", GROUPS_NAMESPACE);
-    if (groupList) {
-      this.updateGroupList(stanza);
+    if (await this.mail.handleStanza(stanza)) return;
+    const spaceList = stanza.getChild("spaces", GROUPS_NAMESPACE);
+    if (spaceList) {
+      this.updateSpaceList(stanza);
       return;
     }
     const supply = mlsChild(stanza, "supply");
@@ -421,16 +540,17 @@ export class XmppService {
       if (Number(supply.attrs.available) < 20) await this.publishKeyPackages(xmpp, true);
       return;
     }
+    if (stanza.getChild("entry", GROUPS_NAMESPACE) && stanza.attrs.type !== "groupchat") return;
     const entry = parseGroupLogEntry(stanza);
     if (entry) {
       const route = await this.routeFor(stanza);
       if (!this.isGroupMember(route.conversationJid)) return;
-      const acceptance = this.sequences.accept(route.conversationJid, entry);
+      const acceptance = this.sequences.accept(route.logJid!, entry);
       if (acceptance.gap) await this.requestGap(xmpp, acceptance.gap);
       if (acceptance.duplicate) return;
       for (const ready of acceptance.ready) {
         const readyRoute = await this.routeFor(ready.stanza);
-        await this.processContent(xmpp, ready.stanza, readyRoute, ready.seq);
+        await this.processContent(xmpp, ready.stanza, readyRoute, ready.seq, ready);
       }
       return;
     }
@@ -439,11 +559,19 @@ export class XmppService {
     await this.processContent(xmpp, stanza, route);
   }
 
-  private async processContent(xmpp: XmppClient, stanza: Element, route: Route, seq?: number): Promise<void> {
+  private async processContent(
+    xmpp: XmppClient,
+    stanza: Element,
+    route: Route,
+    seq?: number,
+    entry?: GroupLogEntry,
+  ): Promise<void> {
     const positions = stanza.getChild("positions", GROUPS_NAMESPACE);
     if (positions) {
-      for (const position of parsePositions(stanza)) {
-        this.positions.set(position.jid, Math.max(this.positions.get(position.jid) ?? 0, position.delivered));
+      if (!route.channelJid) throw new Error("Read Position ohne Channel-Adresse.");
+      for (const position of parsePositions(stanza, route.channelJid)) {
+        const key = `${position.channelJid}|${position.jid}`;
+        this.positions.set(key, Math.max(this.positions.get(key) ?? 0, position.delivered));
       }
     }
     const controls = mlsControlChildren(stanza);
@@ -454,17 +582,21 @@ export class XmppService {
       return;
     }
     if (controls.length > 0) {
-      if (bareJid(stanza.attrs.from ?? "") !== route.dsJid) return;
+      const actual = route.kind === "group"
+        ? fullJid(stanza.attrs.from ?? "")
+        : bareJid(stanza.attrs.from ?? "");
+      const expected = route.kind === "group" ? fullJid(route.dsJid) : bareJid(route.dsJid);
+      if (actual !== expected) return;
       for (const control of controls) {
         await this.handleControl(xmpp, stanza, control, route);
       }
     }
     if (ciphertext) {
       assertNoOuterContent(stanza);
-      await this.processEncrypted(stanza, route, ciphertext, seq);
+      await this.processEncrypted(stanza, route, ciphertext, seq, entry);
       return;
     }
-    if (controls.length > 0 || positions || parseGroupLogEntry(stanza)) return;
+    if (controls.length > 0 || positions || stanza.getChild("entry", GROUPS_NAMESPACE)) return;
     if (["body", "subject", "thread"].some((name) => stanza.getChild(name))) {
       this.emitError("Unverschlüsselte Nachricht verworfen; MLS ist Pflicht.");
     }
@@ -523,24 +655,40 @@ export class XmppService {
     }
   }
 
-  private async processEncrypted(stanza: Element, route: Route, ciphertext: string, seq?: number): Promise<void> {
+  private async processEncrypted(
+    stanza: Element,
+    route: Route,
+    ciphertext: string,
+    seq?: number,
+    entry?: GroupLogEntry,
+  ): Promise<void> {
     const id = stanza.attrs.id?.trim();
     if (!id) throw new Error("Verschlüsselte Nachricht ohne Stanza-ID.");
     const from = stanza.attrs.from ?? "";
     const to = stanza.attrs.to ?? "";
     const own = this.ownPlaintext.get(id);
     const ownCopy = own && (route.kind === "group"
-      ? bareJid(from) === route.conversationJid
+      ? route.channelJid !== null && fullJid(from) === route.channelJid
       : bareJid(from) === this.account);
     if (own && ownCopy) {
-      if (route.kind === "group" && bareJid(to) !== this.account) {
-        throw new Error("Own Group Copy hat ungültige äußere Adressen.");
+      if (route.kind === "group" &&
+          (!route.channelJid || fullJid(from) !== route.channelJid ||
+            fullJid(own.to) !== route.channelJid || entry?.actor !== this.account ||
+            bareJid(to) !== this.account)) {
+        throw new Error("Own Group Copy hat ungültige äußere Adressen oder einen falschen Actor.");
       }
-      this.emitMessage({ ...own, seq });
+      this.emitMessage({
+        ...own,
+        seq,
+        actor: entry?.actor,
+        channelJid: route.channelJid ?? undefined,
+      });
       if (route.kind === "group" && seq) {
-        await this.sendPosition(this.requireConnection(), route.conversationJid, seq).catch((error: unknown) => {
-          this.emitError(errorMessage(error));
-        });
+        await this.sendPosition(
+          this.requireConnection(),
+          route,
+          this.sequences.position(route.logJid!),
+        ).catch((error: unknown) => this.emitError(errorMessage(error)));
       }
       return;
     }
@@ -555,17 +703,13 @@ export class XmppService {
       if (result.kind !== "application" || !result.plaintext) {
         throw new Error("MLS lieferte keine Anwendungsnachricht.");
       }
-      const envelope = parseEnvelope(
-        decodeBase64(result.plaintext),
-        route.kind,
-        stanza.attrs.type,
-      );
+      const envelope = parseEnvelope(decodeBase64(result.plaintext), route.kind);
       if (route.kind === "group") {
-        if (envelope.from !== result.sender_account ||
-            envelope.to !== route.conversationJid ||
-            bareJid(from) !== route.conversationJid ||
+        if (!route.channelJid || !entry?.actor ||
+            envelope.from !== result.sender_account || envelope.from !== entry.actor ||
+            envelope.to !== route.channelJid || fullJid(from) !== route.channelJid ||
             bareJid(to) !== this.account) {
-          throw new Error("Gruppen-Envelope passt nicht zum authentifizierten Absender oder zur Stanza.");
+          throw new Error("Space-Envelope passt nicht zu Actor, Channel und authentifiziertem Absender.");
         }
       } else if (envelope.from !== result.sender_account ||
           envelope.from !== bareJid(from) || envelope.to !== bareJid(to)) {
@@ -581,6 +725,8 @@ export class XmppService {
         timestamp: envelope.timestamp,
         kind: envelope.kind,
         seq,
+        actor: entry?.actor,
+        channelJid: route.channelJid ?? undefined,
       });
       decrypted = true;
     } catch (error) {
@@ -594,14 +740,18 @@ export class XmppService {
         timestamp: new Date().toISOString(),
         kind: route.kind,
         seq,
+        actor: entry?.actor,
+        channelJid: route.channelJid ?? undefined,
         decryptionError: true,
       });
       this.emitError(errorMessage(error));
     }
     if (decrypted && route.kind === "group" && seq) {
-      await this.sendPosition(this.requireConnection(), route.conversationJid, seq).catch((error: unknown) => {
-        this.emitError(errorMessage(error));
-      });
+      await this.sendPosition(
+        this.requireConnection(),
+        route,
+        this.sequences.position(route.logJid!),
+      ).catch((error: unknown) => this.emitError(errorMessage(error)));
     }
   }
 
@@ -621,27 +771,44 @@ export class XmppService {
     this.publishedKeyPackages.add(this.account);
   }
 
-  private async requestGroupList(xmpp: XmppClient): Promise<void> {
-    const response = await this.iqRequest(xmpp, "get", buildGroupsRequest(this.groupListVersion));
-    this.updateGroupList(response);
-    this.groupListLoaded = true;
-    for (const jid of this.knownGroups.keys()) {
-      await this.iqRequest(xmpp, "get", buildPositionRequest(), jid).catch(() => undefined);
+  private async requestSpaceList(xmpp: XmppClient): Promise<void> {
+    const response = await this.iqRequest(xmpp, "get", buildSpacesRequest());
+    this.updateSpaceList(response);
+    this.spaceListLoaded = true;
+    for (const space of this.knownSpaces.values()) {
+      if (space.status !== "member") continue;
+      const stateResponse = await this.iqRequest(xmpp, "get", buildSpaceStateRequest(), space.jid)
+        .catch(() => undefined);
+      if (stateResponse) {
+        const state = parseSpaceState(stateResponse);
+        if (state.channels.length > 0 || state.seq !== undefined) {
+          this.knownSpaces.set(space.jid, {
+            ...space,
+            version: state.version ?? space.version,
+            channels: state.channels.length > 0 ? state.channels : space.channels,
+          });
+        }
+      }
+      const current = this.knownSpaces.get(space.jid) ?? space;
+      for (const channel of current.channels) {
+        const jid = channelAddress(current.jid, channel.id);
+        await this.iqRequest(xmpp, "get", buildPositionRequest(), jid).catch(() => undefined);
+      }
     }
+    this.emitSpaces();
   }
 
-  private updateGroupList(stanza: Element): void {
-    const container = stanza.getChild("groups", GROUPS_NAMESPACE);
-    if (container?.attrs.ver) this.groupListVersion = Number(container.attrs.ver);
-    for (const entry of parseGroupList(stanza)) {
+  private updateSpaceList(stanza: Element): void {
+    for (const entry of parseSpaceList(stanza)) {
       const jid = bareJid(entry.jid);
-      if (entry.status === "none") this.knownGroups.delete(jid);
-      else this.knownGroups.set(jid, { ...entry, jid });
+      if (entry.status === "none") this.knownSpaces.delete(jid);
+      else this.knownSpaces.set(jid, { ...entry, jid });
     }
+    this.emitSpaces();
   }
 
   private isGroupMember(jid: string): boolean {
-    return this.groupListLoaded && this.knownGroups.get(bareJid(jid))?.status === "member";
+    return this.spaceListLoaded && this.knownSpaces.get(bareJid(jid))?.status === "member";
   }
 
   private async requestGap(xmpp: XmppClient, gap: { jid: string; after: number; received: number }): Promise<void> {
@@ -652,7 +819,7 @@ export class XmppService {
     const lastRequest = this.gapRequests.get(key) ?? 0;
     if (Date.now() - lastRequest < 30_000) return;
     this.gapRequests.set(key, Date.now());
-    const iq = xml("iq", { type: "set", id: randomId(), to: bareJid(gap.jid) },
+    const iq = xml("iq", { type: "set", id: randomId(), to: fullJid(gap.jid) },
       buildGapQuery(first, last, randomId()));
     await xmpp.send(iq).catch((error: unknown) => {
       this.gapRequests.delete(key);
@@ -660,16 +827,35 @@ export class XmppService {
     });
   }
 
-  private async sendPosition(xmpp: XmppClient, jid: string, delivered: number, displayed?: number): Promise<void> {
+  private async sendPosition(xmpp: XmppClient, route: Route, delivered: number, displayed?: number): Promise<void> {
+    if (!route.channelJid) throw new Error("Read Position benötigt einen Channel.");
     const now = Date.now();
     if (now - this.lastPositionSent < 3000 && displayed === undefined) return;
     this.lastPositionSent = now;
-    const showDisplayed = displayed ?? (this.activeGroup === bareJid(jid) ? delivered : undefined);
+    const showDisplayed = displayed ?? (this.activeGroup === route.channelJid ? delivered : undefined);
     await xmpp.send(xml("message", {
       type: "groupchat",
       id: randomId(),
-      to: bareJid(jid),
+      to: route.channelJid,
     }, buildReadPosition(delivered, showDisplayed), xml("no-store", { xmlns: HINTS_NAMESPACE })));
+  }
+
+  private makeMailService(): MailService {
+    return new MailService({
+      account: () => this.account,
+      ownJid: () => this.ownJid,
+      iq: (type, child, to) => {
+        const xmpp = this.requireConnection();
+        return this.iqRequest(xmpp, type, child, to);
+      },
+      emitMessage: (message) => this.emitMessage(message),
+      emitError: (message) => this.emitError(message),
+    });
+  }
+
+  private emitSpaces(): void {
+    const spaces = Array.from(this.knownSpaces.values());
+    for (const listener of this.spaceListeners) listener(spaces);
   }
 
   private iqRequest(xmpp: XmppClient, type: "get" | "set", child: Element, to?: string): Promise<Element> {
@@ -711,6 +897,9 @@ export function parseDirectTlsService(value: string): URL {
 
 export function assertModernOutgoing(stanza: Element): void {
   const namespace = stanza.getNS();
+  if (stanza.getChild("groups", "urn:xmpp:groups:0")) {
+    throw new Error("Das Legacy-Groups-Profil urn:xmpp:groups:0 ist deaktiviert.");
+  }
   if (stanza.name === "starttls" || namespace === STARTTLS_NAMESPACE) {
     throw new Error("STARTTLS ist bei diesem Profil verboten.");
   }
@@ -773,9 +962,10 @@ function errorMessage(error: unknown): string {
 
 function randomId(): string {
   if (typeof globalThis.crypto?.randomUUID === "function") return globalThis.crypto.randomUUID();
-  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (character) => {
-    const random = (Math.random() * 16) | 0;
-    const value = character === "x" ? random : (random & 0x3) | 0x8;
-    return value.toString(16);
-  });
+  if (!globalThis.crypto?.getRandomValues) throw new Error("Sichere Zufallsquelle für Stanza-IDs fehlt.");
+  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }

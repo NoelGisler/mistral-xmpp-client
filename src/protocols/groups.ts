@@ -1,19 +1,42 @@
 import xml, { Element } from "@xmpp/xml";
+import { bareJid } from "../messages.js";
 
-export const GROUPS_NAMESPACE = "urn:xmpp:groups:0";
+export const GROUPS_NAMESPACE = "urn:xmpp:groups:1";
 export const MAM_NAMESPACE = "urn:xmpp:mam:2";
 
-export interface GroupListEntry {
+export type SpaceStatus = "member" | "invited" | "requested" | "none";
+
+export interface ChannelDescription {
+  id: string;
+  private: boolean;
+  name?: string;
+  topic?: string;
+  category?: string;
+  position: number;
+  send?: "member" | "admin";
+  admit?: "member" | "admin";
+  expire?: number;
+  version?: number;
+  seq?: number;
+  audience: { jid: string; since?: number }[];
+}
+
+export interface SpaceListEntry {
   jid: string;
-  status: "member" | "invited" | "requested" | "none";
+  status: SpaceStatus;
   name?: string;
   version?: number;
+  inviter?: string;
+  expires?: string;
+  channels: ChannelDescription[];
 }
 
 export interface GroupLogEntry {
   seq: number;
+  log: "space" | "channel";
   actor?: string;
-  id?: string;
+  stamp?: string;
+  version?: number;
   deleted: boolean;
   stanza: Element;
 }
@@ -26,8 +49,101 @@ export interface GroupGap {
 
 export interface GroupPosition {
   jid: string;
+  channelJid: string;
   delivered: number;
   displayed?: number;
+}
+
+export function normalizeChannelJid(value: string): string {
+  const trimmed = value.trim();
+  const slash = trimmed.indexOf("/");
+  if (slash <= 0 || slash !== trimmed.lastIndexOf("/")) {
+    throw new Error("Ein Channel benötigt die Form space@service/channel.");
+  }
+  const space = bareJid(trimmed.slice(0, slash));
+  const channel = trimmed.slice(slash + 1);
+  if (!space.includes("@") || !/^[a-z0-9]{8,32}$/.test(channel)) {
+    throw new Error("Ungültige Space- oder Channel-Adresse.");
+  }
+  return `${space}/${channel}`;
+}
+
+export function channelAddress(spaceJid: string, channelId: string): string {
+  return normalizeChannelJid(`${bareJid(spaceJid)}/${channelId}`);
+}
+
+export function parseChannel(element: Element): ChannelDescription {
+  const id = element.attrs.id ?? "";
+  if (!/^[a-z0-9]{8,32}$/.test(id)) throw new Error("Ungültige Channel-ID.");
+  const position = element.attrs.position === undefined ? 0 : Number(element.attrs.position);
+  const expire = element.attrs.expire === undefined ? 0 : Number(element.attrs.expire);
+  const version = optionalNumber(element.attrs.version, "Version");
+  const seq = optionalNumber(element.attrs.seq, "Sequenz");
+  if (!Number.isSafeInteger(position) || position < 0 || !Number.isSafeInteger(expire) || expire < 0) {
+    throw new Error("Ungültige Channel-Position oder Ablaufzeit.");
+  }
+  return {
+    id,
+    private: element.attrs.private === "true",
+    name: element.attrs.name,
+    topic: element.attrs.topic,
+    category: element.attrs.category,
+    position,
+    send: element.attrs.send as ChannelDescription["send"],
+    admit: element.attrs.admit as ChannelDescription["admit"],
+    expire,
+    version,
+    seq,
+    audience: element.getChildren("account", GROUPS_NAMESPACE).map((account) => ({
+      jid: bareJid(account.attrs.jid ?? ""),
+      since: optionalNumber(account.attrs.since, "Audience-Sequenz"),
+    })).filter((account) => account.jid.length > 0),
+  };
+}
+
+export function parseSpaceList(stanza: Element): SpaceListEntry[] {
+  const spaces = stanza.getChild("spaces", GROUPS_NAMESPACE) ??
+    (stanza.getName() === "spaces" && stanza.getNS() === GROUPS_NAMESPACE ? stanza : null);
+  if (!spaces) return [];
+  return spaces.getChildren("space", GROUPS_NAMESPACE).map((space) => ({
+    jid: bareJid(space.attrs.jid ?? ""),
+    status: (space.attrs.status ?? "none") as SpaceStatus,
+    name: space.attrs.name,
+    version: optionalNumber(space.attrs.ver, "Listenversion"),
+    inviter: space.attrs.inviter ? bareJid(space.attrs.inviter) : undefined,
+    expires: space.attrs.expires,
+    channels: space.getChildren("channel", GROUPS_NAMESPACE).map(parseChannel),
+  })).filter((entry) => entry.jid.length > 0);
+}
+
+export function parseSpaceState(stanza: Element): { version?: number; seq?: number; channels: ChannelDescription[] } {
+  const state = stanza.getChild("state", GROUPS_NAMESPACE);
+  if (!state) return { channels: [] };
+  return {
+    version: optionalNumber(state.attrs.version, "Space-Version"),
+    seq: optionalNumber(state.attrs.seq, "Space-Sequenz"),
+    channels: state.getChildren("channel", GROUPS_NAMESPACE).map(parseChannel),
+  };
+}
+
+export function parseGroupLogEntry(stanza: Element): GroupLogEntry | null {
+  const entry = stanza.getChild("entry", GROUPS_NAMESPACE);
+  if (!entry) return null;
+  const rawSeq = entry.attrs.seq;
+  if (!rawSeq) return null;
+  const seq = Number(rawSeq);
+  if (!Number.isSafeInteger(seq) || seq < 1) throw new Error("Ungültige Log-Sequenznummer.");
+  const log = entry.attrs.log === undefined ? "space" : entry.attrs.log;
+  if (log !== "space" && log !== "channel") throw new Error("Unbekanntes Space-Log.");
+  return {
+    seq,
+    log,
+    actor: entry.attrs.actor ? bareJid(entry.attrs.actor) : undefined,
+    stamp: entry.attrs.stamp,
+    version: optionalNumber(entry.attrs.version, "Entry-Version"),
+    deleted: entry.attrs.deleted === "true",
+    stanza,
+  };
 }
 
 export class GroupSequenceTracker {
@@ -35,22 +151,18 @@ export class GroupSequenceTracker {
   private readonly seen = new Map<string, Set<number>>();
   private readonly pending = new Map<string, Map<number, GroupLogEntry>>();
 
-  accept(jid: string, entry: GroupLogEntry): {
+  accept(logJid: string, entry: GroupLogEntry): {
     accepted: boolean;
     ready: GroupLogEntry[];
     gap?: GroupGap;
     duplicate: boolean;
   } {
-    const key = jid.toLowerCase();
+    const key = logJid.toLowerCase();
     const current = this.positions.get(key) ?? 0;
     const seen = this.seen.get(key) ?? new Set<number>();
     this.seen.set(key, seen);
     if (seen.has(entry.seq) || entry.seq <= current) {
-      const pending = this.pending.get(key);
-      const gap = pending?.size && !pending.has(current + 1)
-        ? { jid, after: current, received: Math.max(...pending.keys()) }
-        : undefined;
-      return { accepted: false, ready: [], duplicate: true, ...(gap ? { gap } : {}) };
+      return { accepted: false, ready: [], duplicate: true, ...this.gap(key, logJid, current) };
     }
     const pending = this.pending.get(key) ?? new Map<number, GroupLogEntry>();
     this.pending.set(key, pending);
@@ -66,61 +178,30 @@ export class GroupSequenceTracker {
       next += 1;
     }
     const position = this.positions.get(key) ?? current;
-    const gap = pending.size > 0 && !pending.has(position + 1)
-      ? {
-          jid,
-          after: position,
-          received: Math.max(...pending.keys()),
-        }
-      : undefined;
     return {
       accepted: ready.length > 0,
       ready,
       duplicate: false,
-      ...(gap ? { gap } : {}),
+      ...this.gap(key, logJid, position),
     };
   }
 
-  position(jid: string): number {
-    return this.positions.get(jid.toLowerCase()) ?? 0;
+  position(logJid: string): number {
+    return this.positions.get(logJid.toLowerCase()) ?? 0;
+  }
+
+  private gap(key: string, logJid: string, position: number): { gap?: GroupGap } {
+    const pending = this.pending.get(key);
+    if (!pending?.size || pending.has(position + 1)) return {};
+    return { gap: { jid: logJid, after: position, received: Math.max(...pending.keys()) } };
   }
 }
 
-export function parseGroupList(stanza: Element): GroupListEntry[] {
-  const groups = stanza.getChild("groups", GROUPS_NAMESPACE) ?? stanza;
-  if (groups.getNS() !== GROUPS_NAMESPACE) return [];
-  return groups.getChildren("group", GROUPS_NAMESPACE).map((group) => ({
-    jid: group.attrs.jid ?? "",
-    status: (group.attrs.status ?? "none") as GroupListEntry["status"],
-    name: group.attrs.name,
-    version: group.attrs.ver ? Number(group.attrs.ver) : undefined,
-  })).filter((entry) => entry.jid.length > 0);
-}
-
-export function parseGroupLogEntry(stanza: Element): GroupLogEntry | null {
-  const entry = stanza.getChild("entry", GROUPS_NAMESPACE);
-  if (!entry) return null;
-  const rawSeq = entry.attrs.seq;
-  if (!rawSeq) return null;
-  const seq = Number(rawSeq);
-  if (!Number.isSafeInteger(seq) || seq < 1) throw new Error("Ungültige Gruppen-Sequenznummer.");
-  return {
-    seq,
-    actor: entry.attrs.actor,
-    id: entry.attrs.id,
-    deleted: entry.attrs.deleted === "true",
-    stanza,
-  };
-}
-
-export function buildReadPosition(delivered: number, displayed?: number, jid?: string): Element {
-  if (!Number.isSafeInteger(delivered) || delivered < 0 ||
-      (displayed !== undefined && (!Number.isSafeInteger(displayed) || displayed < 0))) {
-    throw new Error("Ungültige Leseposition.");
-  }
+export function buildReadPosition(delivered: number, displayed?: number): Element {
+  assertUnsigned(delivered, "Delivered-Position");
+  if (displayed !== undefined) assertUnsigned(displayed, "Displayed-Position");
   return xml("position", {
     xmlns: GROUPS_NAMESPACE,
-    ...(jid ? { jid } : {}),
     delivered: String(delivered),
     ...(displayed !== undefined ? { displayed: String(displayed) } : {}),
   });
@@ -130,11 +211,48 @@ export function buildPositionRequest(): Element {
   return xml("positions", { xmlns: GROUPS_NAMESPACE });
 }
 
-export function buildGroupsRequest(version?: number): Element {
-  return xml("groups", {
+export function buildSpacesRequest(): Element {
+  return xml("spaces", { xmlns: GROUPS_NAMESPACE });
+}
+
+export function buildSpaceStateRequest(since?: number): Element {
+  if (since !== undefined) assertUnsigned(since, "Space-Version");
+  return xml("state", {
     xmlns: GROUPS_NAMESPACE,
-    ...(version !== undefined ? { ver: String(version) } : {}),
+    ...(since !== undefined ? { since: String(since) } : {}),
   });
+}
+
+export function buildCreateSpace(input: {
+  service: string;
+  name: string;
+  members: string[];
+  channelName?: string;
+}): Element {
+  const service = input.service.trim().toLowerCase();
+  const name = input.name.trim();
+  if (!service || service.includes("@") || service.includes("/") || !name) {
+    throw new Error("Group-Service und Space-Name sind erforderlich.");
+  }
+  const members = input.members.map(bareJid).filter(Boolean);
+  if (new Set(members).size !== members.length) throw new Error("Doppelte Space-Mitglieder.");
+  return xml("create", { xmlns: GROUPS_NAMESPACE, service },
+    xml("info", {}, xml("name", {}, name)),
+    ...members.map((jid) => xml("member", { jid })),
+    ...(input.channelName?.trim() ? [xml("channel", { name: input.channelName.trim() })] : []),
+  );
+}
+
+export function parseCreatedSpace(stanza: Element): { jid: string; version: number; channels: ChannelDescription[] } {
+  const created = stanza.getChild("created", GROUPS_NAMESPACE);
+  const jid = bareJid(created?.attrs.jid ?? "");
+  const version = Number(created?.attrs.version);
+  if (!created || !jid || !Number.isSafeInteger(version) || version < 0) {
+    throw new Error("Ungültige Created-Antwort.");
+  }
+  const channels = created.getChildren("channel", GROUPS_NAMESPACE).map(parseChannel);
+  if (!channels.some((channel) => !channel.private)) throw new Error("Der Space hat keinen offenen Channel.");
+  return { jid, version, channels };
 }
 
 export function buildGapQuery(firstSeq: number, lastSeq: number, queryId: string): Element {
@@ -154,12 +272,26 @@ export function buildGapQuery(firstSeq: number, lastSeq: number, queryId: string
   );
 }
 
-export function parsePositions(stanza: Element): GroupPosition[] {
+export function parsePositions(stanza: Element, channelJid: string): GroupPosition[] {
   const positions = stanza.getChild("positions", GROUPS_NAMESPACE);
   if (!positions) return [];
+  const channel = normalizeChannelJid(channelJid);
   return positions.getChildren("position", GROUPS_NAMESPACE).map((position) => ({
-    jid: position.attrs.jid ?? "",
+    jid: bareJid(position.attrs.jid ?? ""),
+    channelJid: channel,
     delivered: Number(position.attrs.delivered),
     displayed: position.attrs.displayed === undefined ? undefined : Number(position.attrs.displayed),
-  })).filter((position) => position.jid && Number.isSafeInteger(position.delivered));
+  })).filter((position) => position.jid && Number.isSafeInteger(position.delivered) && position.delivered >= 0 &&
+    (position.displayed === undefined || (Number.isSafeInteger(position.displayed) && position.displayed >= 0)));
+}
+
+function optionalNumber(value: string | undefined, label: string): number | undefined {
+  if (value === undefined) return undefined;
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) throw new Error(`Ungültige ${label}.`);
+  return parsed;
+}
+
+function assertUnsigned(value: number, label: string): void {
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error(`Ungültige ${label}.`);
 }

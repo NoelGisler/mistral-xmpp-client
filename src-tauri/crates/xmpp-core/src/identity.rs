@@ -83,6 +83,12 @@ impl IdentityStore {
                 account TEXT NOT NULL,
                 conversation_jid TEXT NOT NULL,
                 PRIMARY KEY (account, conversation_jid)
+            );
+            CREATE TABLE IF NOT EXISTS xmpp_mail_state (
+                account TEXT PRIMARY KEY,
+                private_key TEXT,
+                recovery_code TEXT,
+                mailbox_cursor TEXT
             );",
         )?;
         Ok(Self { provider })
@@ -117,6 +123,12 @@ impl IdentityStore {
                 account TEXT NOT NULL,
                 conversation_jid TEXT NOT NULL,
                 PRIMARY KEY (account, conversation_jid)
+            );
+            CREATE TABLE IF NOT EXISTS xmpp_mail_state (
+                account TEXT PRIMARY KEY,
+                private_key TEXT,
+                recovery_code TEXT,
+                mailbox_cursor TEXT
             );",
         )?;
         Ok(Self { provider })
@@ -255,6 +267,72 @@ impl IdentityStore {
             &device,
             &certificate,
         )))
+    }
+
+    pub fn save_mail_key(&self, account: &str, private_key: &str) -> Result<()> {
+        let account = normalize_account(account)?;
+        if private_key.is_empty() {
+            bail!("mail private key must not be empty");
+        }
+        self.provider.connection().execute(
+            "INSERT INTO xmpp_mail_state (account, private_key) VALUES (?1, ?2)
+             ON CONFLICT(account) DO UPDATE SET private_key = excluded.private_key",
+            rusqlite::params![account, private_key],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_mail_key(&self, account: &str) -> Result<Option<String>> {
+        let account = normalize_account(account)?;
+        let mut statement = self
+            .provider
+            .connection()
+            .prepare("SELECT private_key FROM xmpp_mail_state WHERE account = ?1")?;
+        let mut rows = statement.query([account.as_str()])?;
+        Ok(rows.next()?.map(|row| row.get(0)).transpose()?)
+    }
+
+    pub fn save_recovery_code(&self, account: &str, recovery_code: &str) -> Result<()> {
+        let account = normalize_account(account)?;
+        if recovery_code.len() != 32 {
+            bail!("recovery code must contain 32 characters");
+        }
+        self.provider.connection().execute(
+            "INSERT INTO xmpp_mail_state (account, recovery_code) VALUES (?1, ?2)
+             ON CONFLICT(account) DO UPDATE SET recovery_code = excluded.recovery_code",
+            rusqlite::params![account, recovery_code],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_recovery_code(&self, account: &str) -> Result<Option<String>> {
+        let account = normalize_account(account)?;
+        let mut statement = self
+            .provider
+            .connection()
+            .prepare("SELECT recovery_code FROM xmpp_mail_state WHERE account = ?1")?;
+        let mut rows = statement.query([account.as_str()])?;
+        Ok(rows.next()?.map(|row| row.get(0)).transpose()?)
+    }
+
+    pub fn save_mailbox_cursor(&self, account: &str, cursor: &str) -> Result<()> {
+        let account = normalize_account(account)?;
+        self.provider.connection().execute(
+            "INSERT INTO xmpp_mail_state (account, mailbox_cursor) VALUES (?1, ?2)
+             ON CONFLICT(account) DO UPDATE SET mailbox_cursor = excluded.mailbox_cursor",
+            rusqlite::params![account, cursor],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_mailbox_cursor(&self, account: &str) -> Result<Option<String>> {
+        let account = normalize_account(account)?;
+        let mut statement = self
+            .provider
+            .connection()
+            .prepare("SELECT mailbox_cursor FROM xmpp_mail_state WHERE account = ?1")?;
+        let mut rows = statement.query([account.as_str()])?;
+        Ok(rows.next()?.map(|row| row.get(0)).transpose()?)
     }
 
     pub fn signature_key(&self, account: &str) -> Result<SignatureKeyPair> {
@@ -591,5 +669,38 @@ mod tests {
         )
         .unwrap();
         verify_certificate(&certificate, store.provider().crypto(), now_seconds()).unwrap();
+    }
+
+    #[test]
+    fn mail_state_round_trip_is_per_account() {
+        let store = IdentityStore::in_memory().unwrap();
+        store
+            .save_mail_key("Alice@A.Example", "private-key")
+            .unwrap();
+        store
+            .save_recovery_code("alice@a.example", "M4XW6ZDJNZTSA3LBNFWCA5DPOBUWG4ZA")
+            .unwrap();
+        store
+            .save_mailbox_cursor("alice@a.example", "opaque-cursor")
+            .unwrap();
+        assert_eq!(
+            store.load_mail_key("alice@a.example").unwrap().as_deref(),
+            Some("private-key")
+        );
+        assert_eq!(
+            store
+                .load_recovery_code("alice@a.example")
+                .unwrap()
+                .as_deref(),
+            Some("M4XW6ZDJNZTSA3LBNFWCA5DPOBUWG4ZA")
+        );
+        assert_eq!(
+            store
+                .load_mailbox_cursor("alice@a.example")
+                .unwrap()
+                .as_deref(),
+            Some("opaque-cursor")
+        );
+        assert_eq!(store.load_mail_key("bob@b.example").unwrap(), None);
     }
 }

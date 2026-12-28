@@ -1,48 +1,75 @@
 # XMPP Tauri Client
 
-Ein plattformübergreifender XMPP-Client mit **Tauri 2**, **TypeScript**, **OpenMLS 0.10** und nativem **Direct TLS 1.3**. Desktop, Android und iOS verwenden denselben Frontend-Code und denselben Rust-Kern.
+Ein plattformübergreifender XMPP-Client mit **Tauri 2**, **TypeScript**, **OpenMLS 0.10**, **OpenPGP.js 6.3.0** und nativem **Direct TLS 1.3**. Desktop, Android und iOS verwenden denselben Frontend-Code und denselben Rust-Kern.
 
-> **Status:** Dies ist eine grundlegende Überarbeitung und ein funktionsfähiger Entwicklungsstand, noch keine bestätigte Vollimplementierung des hochgeladenen XMPP-Profils. Ein Live-Server- und Mobile-Interoperability-Test steht noch aus. Die nicht abgeschlossenen Bereiche sind unten ausdrücklich aufgeführt.
+> **Status:** Entwicklungsstand für die derzeitigen ProtoXEP-Entwürfe, keine bestätigte Vollimplementierung. Die Dokumente sind nicht bei der XSF eingereicht und können sich ändern. Live-Server-Interoperability sowie Android-/iOS-Builds stehen noch aus. Nicht abgeschlossene Bereiche sind unten ausdrücklich aufgeführt.
 
-## Implementierter Stand
+## Implementierte Protokollgrundlagen
+
+| Erweiterung | Stand im Client |
+|---|---|
+| MLS End-to-End Encryption | **0.0.11**, `urn:xmpp:mls:0` |
+| Account-Based Group Chat | **0.0.9**, `urn:xmpp:groups:1` |
+| Mail Topics | **0.0.9**, `urn:xmpp:mail-topics:0` |
+| Account Recovery Code | **0.0.1**, `urn:xmpp:recovery-code:0` |
 
 ### Transport und Login
 
 - Native TCP-Verbindung mit Direct TLS 1.3 über `rustls`; Standardport **5223**.
-- Login-Service ausschließlich in der Form `xmpps://host[:port]`, beispielsweise `xmpps://example.org:5223`.
-- Zertifikatsprüfung gegen die WebPKI-Roots; optional kann eine zusätzliche CA als PEM übergeben werden.
-- xmpp.js übernimmt SASL2, Bind2, FAST und Stream Management. Legacy SASL, legacy Resource-Binding und STARTTLS werden vor dem Senden abgelehnt. Es ist nur der Direct-TLS-Transport registriert; es gibt keinen WebSocket-Fallback.
-- Die native Laufzeit ist erforderlich. Die Weboberfläche ist nicht ein alternativer unverschlüsselter Client.
+- Login-Service ausschließlich als `xmpps://host[:port]`, zum Beispiel `xmpps://example.org:5223`.
+- Zertifikatsprüfung gegen die WebPKI-Roots; optional zusätzliche CA als PEM.
+- SASL2, Bind2, FAST und Stream Management über xmpp.js. Legacy SASL, legacy Resource-Binding, STARTTLS und WebSocket-Fallback werden abgelehnt.
+- Die native Tauri-Laufzeit ist erforderlich; die Weboberfläche ist kein unverschlüsselter Fallback-Client.
 
-### MLS und Nachrichten
+### MLS-Chats und Spaces
 
-- OpenMLS mit der verpflichtenden Ciphersuite **0x0001** (`MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`).
+- OpenMLS mit verpflichtender Ciphersuite **0x0001** (`MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`).
 - Ed25519-Account- und Device-Keys, Device-Zertifikate in LeafNode-Extension **0xF5A1**, `xmpp_conversation` in GroupContext-Extension **0xF5A0**.
-- Persistenter OpenMLS-SQLite-Store sowie persistente Identitäts-, Konversations-, Deduplizierungs- und External-Join-Metadaten.
-- KeyPackages mit 90 Tagen Lifetime; der Service veröffentlicht normalerweise 100 Packages und ein Package mit dem XML-Attribut `last-resort='true'`. Das Attribut ist laut Profil entscheidend; es wird kein eigener Last-Resort-Marker in MLS erzeugt.
-- Direkte Chats, Self-Chats und Gruppen verwenden MLS. Handshakes sind `PublicMessage`, Anwendungsnachrichten `PrivateMessage`.
-- Group-Erstellung, Welcome-Join, Pending Proposals, Commits und External Commits. Eigene und fremde Commits werden erst nach passendem `<committed/>` und geprüfter neuer Epoche freigegeben. Ein External Join bleibt bis dahin persistent gesperrt.
-- Commit-GroupInfo ohne Ratchet Tree; initiale GroupInfo mit Tree und `external_pub`.
-- XEP-0420-Envelopes mit Body, optional Subject/Thread, Absender, Empfänger und Zeit. Äußere MLS-Stanzas enthalten kein `<body/>`, `<subject/>` und `<thread/>`.
-- StanzaBinding über die Stanza-ID, persistente Duplikaterkennung, aufbewahrter eigener Plaintext für zurückkommende eigene Kopien und kein Plaintext-Fallback bei MLS-Fehlern.
-- Bei Direktchats werden höchstens fünf vergangene Epochen und zusätzlich höchstens sieben Tage alte Past-Epoch-Secrets retained.
+- Persistenter OpenMLS-SQLite-Store für Identitäten, Konversationen, Deduplizierung und External-Join-Metadaten.
+- Direkte Chats, Self-Chats und Spaces verwenden weiterhin MLS. Mail Topics verwenden dagegen ausschließlich OpenPGP und keinen MLS-Envelope.
+- Group-Erstellung, Welcome-Join, Pending Proposals, Commits und External Commits; Commit-Freigabe erst nach passendem `<committed/>` und geprüfter Epoche.
+- XEP-0420-Envelopes ohne äußere Body-/Subject-/Thread-Inhalte, StanzaBinding und kein Plaintext-Fallback.
+- **Offene Channels:** Nachricht und Envelope verwenden die volle Channel-JID; MLS-Gruppe und Log verwenden die Bare-JID des Space. Alle offenen Channels teilen sich diese Gruppe und Sequenzreihe.
+- **Private Channels:** volle Channel-JID für Nachricht, Envelope, MLS-Gruppe, DS und eigenes Log.
+- Beim Empfang müssen MLS-Absender, `actor` des Entries, Envelope-`<to/>` und tatsächlicher Channel übereinstimmen. Ein in einen anderen offenen Channel replayter Envelope wird nicht als Nachricht angezeigt.
+- Space-/Channel-Listen, Space-Erstellung und State-Abfrage, konsekutive Sequenzen pro Log, Duplikatbehandlung, Gap-Pufferung und MAM-Gap-Anfragen sowie Channel-bezogene Read Positions.
+- `log='channel'` wird nur für private Channels akzeptiert; nummerierte Entries werden nur als `groupchat` verarbeitet. Das alte `urn:xmpp:groups:0` ist deaktiviert.
 
-### Oberfläche und Account-Groups
+### Mail Topics und OpenPGP
 
-- Responsive Ansicht mit getrennten Bereichen **Nachrichten**, **Gruppen** und **Mail**.
-- Mail-Threads werden über normalisierte Subjects gruppiert. `groupchat` bleibt auch mit Subject eine Gruppe.
-- DS-Kontrollstanzas werden vor der Nachrichtenklassifikation verarbeitet und nicht als Mail oder ungelesene Nachricht angezeigt.
-- Account-Groups-Liste, konsekutive Sequenzprüfung, Duplikatbehandlung, Gap-Pufferung und MAM-Gap-Anfrage sowie gruppenbezogene Read Positions (`delivered`/`displayed`) sind als Protokollmodule und Service-Pfade angelegt.
+- **OpenPGP.js 6.3.0** als kryptografische Bibliothek; keine eigene Krypto-Implementierung und kein GnuPG.
+- Version-6-Keys mit primärem Ed25519-Schlüssel, genau einem X25519-Encryption-Subkey, genau einer `xmpp:`-User-ID und ohne Ablaufdatum. Andere Key- oder Packet-Profile werden abgelehnt.
+- SEIPD **v2** mit **AES-256 und OCB**, PKESK/SKESK **v6**, Signaturen **v6** mit SHA-256 oder SHA-512. Komprimierte Packets werden nicht erzeugt oder akzeptiert.
+- Getrennte Data- und Recipient-Key-Packets einschließlich Autor, SHA-256-`key-hash` über den 32-Byte-Session-Key sowie Padding nach der Signatur auf ein Vielfaches von **2048 Bytes**.
+- Signierter `<content/>` und signierter/verschlüsselter äußerer `<letter/>`; Signatur-, Absender-, Topic-, Empfänger- und Änderungsprüfung.
+- Topic-Adressen mit 20 zufälligen Zeichen aus `a`–`z` und `0`–`9`; Side-Thread-IDs mit 16 hexadezimalen Zeichen.
+- Detached Service-Signaturen über die exakten Record-Bytes, Entry-ID als SHA-256 des Records, `previous`-Hash-Chain, Nummern und Zeiten sowie Member-/Owner-Übergänge für die implementierten Änderungen.
+- `<post/>`/`<posted/>`, Mailbox mit opaken Cursorn, `complete`/`gap`, History-Anfragen, entschlüsselte Letters und Entry-Hash-Receipts (`delivered`/`read`, keine numerischen Gruppenpositionen). Receipts werden nur für geöffnete, lückenlose und nicht als Stranger eingestufte Topics gesendet.
+- Reactions werden am Ziel-Letter angezeigt und nicht als eigene ungelesene Letters gezählt. Korrekturen werden als bearbeitet markiert; Side Letters erhalten eine eigene, dauerhaft gekennzeichnete Ansicht.
+- Recovery-Codes mit 160 Zufallsbits, Base32-Format, HKDF-Code-ID und Bestätigung neu erzeugter Codes vor der Registrierung. Mail-Backups enthalten binäre Transferable Secret Keys und werden mit dem Code als OpenPGP-Passwort verschlüsselt.
+- Native Speicherung pro Account für Mail-Key, Recovery-Code und Mailbox-Cursor in der vorhandenen SQLite-App-Datenbank.
+
+Der veröffentlichte Mail-Topics-Testvektor wird in den Tests vollständig geprüft: Bob-Backup und Zertifikat, Alice-/Service-Zertifikate, detached Record-Signatur, Entry-ID, Letter-Entschlüsselung und Content-Signatur.
+
+### Oberfläche
+
+- Responsive Bereiche **Nachrichten**, **Spaces** und **Mail Topics**.
+- Spaces zeigen ihre Channels mit Namen, Kategorien und Positionen. Eine einzelne Gruppe muss nicht als komplexe Space-Struktur bedient werden.
+- Mail-Threads werden über die stabile **Topic-JID** geführt, nicht über normalisierte Subjects. Ein geänderter Betreff erzeugt keinen neuen Thread.
+- Mail-Text wird vorerst als Text angezeigt. Rohes HTML wird nicht interpretiert und es werden keine Netzwerkbilder oder anderen Remote-Inhalte geladen.
 
 ## Architektur
 
-- `src/renderer.ts`: responsive UI und Conversation-State.
-- `src/xmpp-service.ts`: Direct-TLS-Login, moderne Login-Guards, MLS-Abläufe und Stanza-Routing.
+- `src/renderer.ts`: responsive UI, Space-/Channel- und Topic-State.
+- `src/xmpp-service.ts`: Direct-TLS-Login, MLS-Abläufe und Space-/Channel-Routing.
+- `src/mail-service.ts`: Mail-Keys, Certificates, Topics, Posts, Mailbox, Records und Receipts.
+- `src/protocols/openpgp.ts`: profilgebundene OpenPGP.js-Operationen.
+- `src/protocols/mail-topics.ts`: Letter-, Record-, Post-, Mailbox- und History-Wire-Formate.
+- `src/protocols/groups.ts`: Spaces, Channels, Logs, Sequenzen und Read Positions.
+- `src/protocols/recovery.ts`: Recovery-Code-Format, HKDF-IDs und XML.
 - `src/direct-tls-connection.ts`: xmpp.js-Adapter für den nativen Socket.
-- `src/protocols/`: Envelope-, MLS- und Account-Groups-Wire-Formate.
 - `src/tauri.ts`: typisierte native Invoke-Brücke.
-- `src-tauri/crates/xmpp-core/`: unabhängiger, testbarer Rust-Kern für Transport, Identitäten, persistenten State und OpenMLS.
-- `src-tauri/src/lib.rs`: Tauri-Commands und gemeinsamer Desktop-/Mobile-Einstieg.
+- `src-tauri/crates/xmpp-core/`: unabhängiger Rust-Kern für Transport, Identitäten, persistenten State und OpenMLS.
 
 ## Entwicklung und Prüfungen
 
@@ -52,37 +79,38 @@ Voraussetzungen: Node.js 22, npm, Rust und die von `tauri info` gemeldeten Syste
 npm install
 npm test
 npm run build
-cargo test --manifest-path src-tauri/crates/xmpp-core/Cargo.toml
+cargo test --locked --manifest-path src-tauri/crates/xmpp-core/Cargo.toml
 cargo fmt --manifest-path src-tauri/Cargo.toml --check
 npm run tauri dev
 ```
 
-Der unabhängige Core-Test verwendet echte OpenMLS-Operationen mit mehreren Geräten: KeyPackages, Zertifikate, Group-Erstellung, Welcome, externe Joins, Commits, Epochebestätigung, verschlüsselte Anwendungsnachrichten, falsche Stanza-IDs, Duplikate und SQLite-Neustarts. Die Frontend-Tests prüfen unter anderem Envelope-Roundtrips, fehlende Outer-Inhaltselemente, DS-Routing, Gruppensequenzen, Read Positions, Direct-TLS-URLs und Legacy-Guards.
+Aktueller Stand:
+
+- `npm test`: **43 Tests bestanden**, einschließlich OpenPGP-Roundtrips, veröffentlichter Mail-Vektoren, Topic-Posts mit zwei Records, Mailbox-Entschlüsselung, Receipt-Regeln, Recovery-Setup, Space-Routing und Replay-Ablehnung.
+- Rust-Core: **10 Tests bestanden** mit echten OpenMLS-Operationen und Mail-State-Persistenz.
+- `npm run build`: TypeScript und Vite-Produktionsbuild bestanden.
 
 ### Android und iOS
 
 ```bash
 npm run android:init
 npm run android:dev
-```
-
-Android benötigt Java, Android Studio und das Android SDK. iOS benötigt macOS und Xcode:
-
-```bash
 npm run ios:init
 npm run ios:dev
 ```
 
-Die mobilen Projekte werden unter `src-tauri/gen/` erzeugt. In der aktuellen Linux-Umgebung wurden keine Android- oder iOS-Builds erfolgreich ausgeführt.
+Android benötigt Java, Android Studio und das Android SDK. iOS benötigt macOS und Xcode. In der aktuellen Linux-Umgebung wurden keine erfolgreichen Android- oder iOS-Builds ausgeführt.
 
 ## Noch nicht abgeschlossen oder nicht live verifiziert
 
-- Live-Interoperability mit einem Server; der Testserver muss mindestens MLS **0.0.6** und Groups **0.0.3** unterstützen. Die hochgeladenen aktuellen Dokumente beschreiben MLS **0.0.7** und Groups **0.0.4**.
-- Vollständige sechsstellige Device-Linking-Strecke, Recovery/Reset, Kontaktverifikation und der komplette KeyPackage-Lebenszyklus (einschließlich Löschen verwendeter privater Keys und rechtzeitigem Last-Resort-Ersatz).
-- Vollständiges Archive-Catch-up, externe HTTPS-Blobs und HTTP File Upload (XEP-0363).
-- Vollständige Group-Verwaltung und automatischer Abgleich von Account-Membership und MLS-Baum.
-- CSI (XEP-0352), Push (XEP-0357), Channel Binding/SCRAM-PLUS (XEP-0440) und die weiteren optionalen Profil-Erweiterungen.
-- Vollständige serverseitige und clientseitige Commit-Autorisierungsregeln für jeden Proposal-Fall.
-- Native GUI-, Android- und iOS-Builds in dieser Umgebung. Der vollständige Linux-Tauri-Check ist derzeit an fehlendem `pkg-config`/GLib vorbehaltlich der Systemvoraussetzungen blockiert; der unabhängige Rust-Core ist davon nicht betroffen.
-
-Diese Punkte werden nicht durch die vorhandenen Unit-Tests als erfüllt behauptet.
+- **Keine Live-Interoperability** mit einem Server, der diese neuen ProtoXEP-Versionen implementiert. Unit- und Vektortests ersetzen keinen Server-Test.
+- **Calls:** One-on-One Calls 0.0.2 und Group Calls 0.0.4 aus demselben Dokumentordner sind noch nicht implementiert.
+- **Mail-Attachments und große Letters:** HTTP File Upload (XEP-0363), externe Data-URLs, sichere PDF-Darstellung und Attachments sind nicht implementiert. Letters über 64 KiB werden ausdrücklich abgelehnt statt falsch übertragen.
+- **Mail-Komfort und Administration:** vollständiges GFM-Rendering, Forwarding, Ask-/Inbox-Sortierung, Stranger-Acceptance und rosterabhängige Receipts, Labels, Suche, Leave/Block/Settings, bestätigtes Reopen, Address-Taken-Retry und der vollständige Members-Changed-Workflow fehlen.
+- **Mail-History und Keys:** Resealing/Supplying, vollständige Gap-Wiederherstellung über alle Pages, Private Data, Zertifikatsverifikation und Key-Change-Bestätigung in der UI, Key Replacement, Mail/Chat-Key-Linking sowie vollständige Korrektur-History und Side-Letter-Compose fehlen. Mehrere gleichzeitige Add-Änderungen werden abgelehnt.
+- **Offline-Mail:** ein persistenter Outbox-Versand und eine vollständige lokale, durchsuchbare Letter-Datenbank sind nicht implementiert.
+- **Spaces-Verwaltung:** Einladungen annehmen/ablehnen, Join-Links, Leave, Member-/Rollen-/Channel-Verwaltung, vollständige inkrementelle State-Changes und der automatische Abgleich privater Audiences mit MLS-Bäumen fehlen.
+- **Recovery und Devices:** vollständiger MLS-Recovery-Backup, Device-Linking und KeyPackage-Lebenszyklus sind nicht abgeschlossen. Die SQLite-App-Datenbank ersetzt kein Betriebssystem-Secure-Storage/Stronghold; der Schutz ruhender Schlüssel hängt daher auch vom Betriebssystem und App-Sandboxing ab.
+- **Archive und weitere Profile:** vollständiges MAM-Catch-up, CSI, Push und Channel Binding/SCRAM-PLUS sind nicht abgeschlossen.
+- **Native Builds:** `cargo check --locked --manifest-path src-tauri/Cargo.toml` ist in dieser Umgebung durch fehlendes `pkg-config`/GLib blockiert; WebKitGTK und librsvg fehlen ebenfalls. Der unabhängige Rust-Core ist davon nicht betroffen.
+- Die Kombination der ProtoXEP-Kryptobausteine ist gemäß den Dokumenten selbst noch kryptografisch zu prüfen. Dieser Client beansprucht keine bestätigte vollständige Compliance.

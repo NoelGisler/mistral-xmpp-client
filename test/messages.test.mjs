@@ -3,150 +3,110 @@ import assert from "node:assert/strict";
 import {
   classifyMessage,
   createConversationIdentity,
+  createMailDraftIdentity,
   createOutgoingMessage,
   getConversationIdentity,
   normalizeSendMessageInput,
+  toChatMessage,
 } from "../.test-dist/messages.js";
 
-test("normale und Chat-Nachrichten ohne Subject sind Direktnachrichten", () => {
-  assert.equal(classifyMessage({ type: "normal" }), "direct");
-  assert.equal(classifyMessage({ type: "chat" }), "direct");
-  assert.equal(classifyMessage({ type: "chat", subject: "Betreff" }), "direct");
+const timestamp = "2026-01-01T00:00:00.000Z";
+
+test("Subjects keine Mail-Klassifikation mehr aus", () => {
+  assert.equal(classifyMessage({ type: "normal", subject: "Projekt" }), "direct");
+  assert.equal(classifyMessage({ type: "chat", subject: "Projekt" }), "direct");
+  assert.equal(classifyMessage({ type: "groupchat", subject: "Projekt" }), "group");
+  assert.equal(classifyMessage({ type: "normal", kind: "mail" }), "mail");
 });
 
-test("Groupchat bleibt auch mit Subject eine Gruppennachricht", () => {
-  assert.equal(classifyMessage({ type: "groupchat" }), "group");
-  assert.equal(
-    classifyMessage({ type: "groupchat", subject: "Betreff" }),
-    "group"
-  );
+test("Mail Topics haben eine stabile Topic-Identität statt Subject-Threads", () => {
+  const topic = "q7m2x9k4t8v3w6z1c5b0@mail.a.example";
+  const first = createConversationIdentity("mail", topic, "Cabin in July");
+  const renamed = createConversationIdentity("mail", topic, "Cabin in August");
+  const other = createConversationIdentity("mail", "aaaaaaaaaaaaaaaaaaaa@mail.a.example", "Cabin in July");
+  assert.equal(first.id, `mail:${topic}`);
+  assert.equal(renamed.id, first.id);
+  assert.notEqual(other.id, first.id);
+  assert.equal(renamed.title, "Cabin in August");
 });
 
-test("normal und mail mit Subject sind Mail-Nachrichten", () => {
-  assert.equal(
-    classifyMessage({ type: "normal", subject: "Projektupdate" }),
-    "mail"
-  );
-  assert.equal(
-    classifyMessage({ type: "mail", subject: "Projektupdate" }),
-    "mail"
-  );
-  assert.equal(classifyMessage({ type: "normal", subject: "   " }), "direct");
+test("Gruppen identifizieren volle Channel-JIDs und eigene Actors", () => {
+  const channel = "g7f3k2m9@groups.example.org/k3v9x2ab";
+  const identity = createConversationIdentity("group", channel, "Balcony");
+  assert.equal(identity.id, `group:${channel}`);
+  assert.equal(identity.peerJid, channel);
+  assert.equal(identity.spaceJid, "g7f3k2m9@groups.example.org");
+  assert.equal(identity.channelId, "k3v9x2ab");
+  assert.throws(() => createConversationIdentity("group", "g7f3k2m9@groups.example.org"), /Channel-JID/);
+
+  const own = toChatMessage({
+    id: "m1",
+    from: channel,
+    to: "alice@a.example",
+    actor: "alice@a.example",
+    channelJid: channel,
+    type: "groupchat",
+    body: "Hello",
+    timestamp,
+    kind: "group",
+  }, "alice@a.example/phone");
+  assert.equal(own.isOwn, true);
+  assert.equal(getConversationIdentity(own, "alice@a.example/phone").peerJid, channel);
 });
 
-test("Mail-Threads gruppieren normalisierte Subjects über Absender hinweg", () => {
-  const ownJid = "me@example.org/tauri";
-  const first = {
-    id: "1",
-    from: "alice@example.org/desktop",
-    to: ownJid,
-    type: "normal",
-    body: "Erste Nachricht",
-    subject: "  Projekt   Update ",
-    timestamp: new Date().toISOString(),
-  };
-  const second = {
-    ...first,
-    id: "2",
-    from: "bob@example.org/mobile",
-    subject: "Projekt Update",
-  };
-
-  const firstIdentity = getConversationIdentity(first, ownJid);
-  const secondIdentity = getConversationIdentity(second, ownJid);
-  assert.equal(firstIdentity.id, "mail:projekt update");
-  assert.equal(secondIdentity.id, firstIdentity.id);
-  assert.equal(firstIdentity.title, "Projekt Update");
-  assert.notEqual(
-    createConversationIdentity("mail", "alice@example.org", "Anderes Subject").id,
-    firstIdentity.id
-  );
+test("Neue Mail Drafts benötigen Subject und Empfänger", () => {
+  const draft = createMailDraftIdentity("  Cabin   in July ", ["bob@b.example", "alice@a.example"], "MAIL.A.EXAMPLE");
+  assert.equal(draft.id, "mail:draft");
+  assert.equal(draft.title, "Cabin in July");
+  assert.equal(draft.peerJid, "");
+  assert.equal(draft.mailService, "mail.a.example");
+  assert.deepEqual(draft.recipients, ["bob@b.example", "alice@a.example"]);
+  assert.throws(() => createMailDraftIdentity("", ["bob@b.example"]), /Subject/);
+  assert.throws(() => createMailDraftIdentity("Cabin", []), /Empfänger/);
 });
 
-test("Direkt- und Gruppen-IDs verwenden die richtige Gegenstelle", () => {
-  const ownJid = "me@example.org/tauri";
-  const incomingGroup = getConversationIdentity(
-    {
-      id: "group-1",
-      from: "raum@groups.example.org/alice",
-      to: ownJid,
-      type: "groupchat",
-      body: "Hallo Gruppe",
-      timestamp: new Date().toISOString(),
-    },
-    ownJid
-  );
-  assert.equal(incomingGroup.id, "group:raum@groups.example.org");
-  assert.equal(incomingGroup.peerJid, "raum@groups.example.org");
-
-  const ownDirect = getConversationIdentity(
-    {
-      id: "direct-1",
-      from: ownJid,
-      to: "alice@example.org/desktop",
-      type: "normal",
-      body: "Hallo Alice",
-      timestamp: new Date().toISOString(),
-    },
-    ownJid
-  );
-  assert.equal(ownDirect.id, "direct:alice@example.org");
-  assert.equal(ownDirect.peerJid, "alice@example.org");
-});
-
-test("Ausgehende Nachrichten verwenden chat, groupchat und Mail-Subject", () => {
+test("Ausgehende Nachrichten verwenden Chat, volle Channel-JID und Mail Topic", () => {
   const direct = createOutgoingMessage(
-    { to: "alice@example.org", body: "Hallo", kind: "direct" },
-    "me@example.org/tauri",
-    "id-1",
-    "2026-01-01T00:00:00.000Z"
+    { to: "bob@b.example", body: "Hello", kind: "direct", subject: "Kein Mail-Thread" },
+    "alice@a.example/phone",
+    "d1",
+    timestamp,
   );
   assert.equal(direct.type, "chat");
-  assert.equal(direct.isOwn, true);
-  assert.equal(direct.timestamp, "2026-01-01T00:00:00.000Z");
+  assert.equal(direct.kind, "direct");
 
+  const channel = "g7f3k2m9@groups.example.org/k3v9x2ab";
   const group = createOutgoingMessage(
-    { to: "raum@groups.example.org", body: "Hallo", kind: "group" },
-    "me@example.org/tauri",
-    "id-2"
+    { to: channel, body: "Hello", kind: "group" },
+    "alice@a.example/phone",
+    "g1",
+    timestamp,
   );
   assert.equal(group.type, "groupchat");
+  assert.equal(group.to, channel);
+  assert.equal(group.channelJid, channel);
 
   const mail = createOutgoingMessage(
-    {
-      to: "alice@example.org",
-      body: "Inhalt",
-      kind: "mail",
-      subject: "  Projekt   Update ",
-    },
-    "me@example.org/tauri",
-    "id-3"
+    { to: "q7m2x9k4t8v3w6z1c5b0@mail.a.example", body: "Letter", kind: "mail", subject: "Cabin" },
+    "alice@a.example/phone",
+    "m1",
+    timestamp,
   );
   assert.equal(mail.type, "normal");
-  assert.equal(mail.subject, "Projekt Update");
+  assert.equal(mail.topicJid, "q7m2x9k4t8v3w6z1c5b0@mail.a.example");
 });
 
-test("Versand validiert Empfänger, Body und Mail-Subject", () => {
-  assert.throws(
-    () => normalizeSendMessageInput({ to: "", body: "Hallo", kind: "direct" }),
-    /Empfänger-JID/
-  );
-  assert.throws(
-    () =>
-      normalizeSendMessageInput({
-        to: "alice@example.org",
-        body: " ",
-        kind: "direct",
-      }),
-    /nicht leer/
-  );
-  assert.throws(
-    () =>
-      normalizeSendMessageInput({
-        to: "alice@example.org",
-        body: "Inhalt",
-        kind: "mail",
-      }),
-    /Subject/
-  );
+test("Versand validiert direkte, gruppenbezogene und neue Mail-Adressen", () => {
+  assert.throws(() => normalizeSendMessageInput({ to: "", body: "Hello", kind: "direct" }), /Empfänger-JID/);
+  assert.throws(() => normalizeSendMessageInput({ to: "room@groups.example", body: "Hello", kind: "group" }), /Channel-JID/);
+  assert.throws(() => normalizeSendMessageInput({ to: "", body: "Letter", kind: "mail", recipients: ["bob@b.example"] }), /Subject/);
+  assert.throws(() => normalizeSendMessageInput({ to: "", body: "Letter", kind: "mail", subject: "Cabin" }), /Empfänger/);
+  const valid = normalizeSendMessageInput({
+    to: "",
+    body: "Letter",
+    kind: "mail",
+    subject: "Cabin",
+    recipients: ["BOB@B.EXAMPLE/phone"],
+  });
+  assert.deepEqual(valid.recipients, ["bob@b.example"]);
 });
