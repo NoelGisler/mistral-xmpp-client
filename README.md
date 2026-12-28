@@ -1,6 +1,6 @@
 # XMPP Tauri Client
 
-Ein plattformübergreifender XMPP-Client mit **Tauri 2**, **TypeScript**, **OpenMLS 0.10**, **OpenPGP.js 6.3.0** und nativem **Direct TLS 1.3**. Desktop, Android und iOS verwenden denselben Frontend-Code und denselben Rust-Kern.
+Ein plattformübergreifender XMPP-Client mit **Tauri 2**, **TypeScript**, **OpenMLS 0.10** und nativem **Direct TLS 1.3**. Desktop, Android und iOS verwenden denselben Frontend-Code und denselben Rust-Kern.
 
 > **Status:** Entwicklungsstand für die derzeitigen ProtoXEP-Entwürfe, keine bestätigte Vollimplementierung. Die Dokumente sind nicht bei der XSF eingereicht und können sich ändern. Live-Server-Interoperability sowie Android-/iOS-Builds stehen noch aus. Nicht abgeschlossene Bereiche sind unten ausdrücklich aufgeführt.
 
@@ -8,10 +8,10 @@ Ein plattformübergreifender XMPP-Client mit **Tauri 2**, **TypeScript**, **Open
 
 | Erweiterung | Stand im Client |
 |---|---|
-| MLS End-to-End Encryption | **0.0.11**, `urn:xmpp:mls:0` |
+| MLS End-to-End Encryption | **0.0.12**, `urn:xmpp:mls:0` |
 | Account-Based Group Chat | **0.0.9**, `urn:xmpp:groups:1` |
-| Mail Topics | **0.0.9**, `urn:xmpp:mail-topics:0` |
-| Account Recovery Code | **0.0.1**, `urn:xmpp:recovery-code:0` |
+| Mail Topics | **0.0.11**, `urn:xmpp:mail-topics:1` |
+| Account Recovery Code | **0.0.3**, `urn:xmpp:recovery-code:0` |
 
 ### Transport und Login
 
@@ -27,7 +27,7 @@ Ein plattformübergreifender XMPP-Client mit **Tauri 2**, **TypeScript**, **Open
 - Ed25519-Account- und Device-Keys, Device-Zertifikate in LeafNode-Extension **0xF5A1**, `xmpp_conversation` in GroupContext-Extension **0xF5A0**.
 - Persistenter OpenMLS-SQLite-Store für Identitäten, Konversationen, Deduplizierung und External-Join-Metadaten.
 - Device-Liste und Erstregistrierung vor dem KeyPackage-Publish; aktive Geräte werden nicht erneut registriert, dormante Geräte mit `replace='true'` reaktiviert. Vorhandene fremde Identitäten werden nicht überschrieben.
-- Direkte Chats, Self-Chats und Spaces verwenden weiterhin MLS. Mail Topics verwenden dagegen ausschließlich OpenPGP und keinen MLS-Envelope.
+- Direkte Chats, Self-Chats und Spaces verwenden MLS. Mail Topics verwenden ebenfalls MLS (eigene MLS-Gruppe pro Topic/Side Thread), aber mit abgeleiteten und behaltenen Topic Keys statt MLS-Privatnachrichten.
 - Group-Erstellung, Welcome-Join, Pending Proposals, Commits und External Commits; Commit-Freigabe erst nach passendem `<committed/>` und geprüfter Epoche.
 - XEP-0420-Envelopes ohne äußere Body-/Subject-/Thread-Inhalte, StanzaBinding und kein Plaintext-Fallback.
 - **Offene Channels:** Nachricht und Envelope verwenden die volle Channel-JID; MLS-Gruppe und Log verwenden die Bare-JID des Space. Alle offenen Channels teilen sich diese Gruppe und Sequenzreihe.
@@ -44,24 +44,22 @@ Ein plattformübergreifender XMPP-Client mit **Tauri 2**, **TypeScript**, **Open
 - **Eingeschränkter Login:** Der Fallback ist immer aktiv und benötigt keinen Login-Haken. MLS-Fehler öffnen die Hauptansicht mit dauerhafter Warnung; MLS-Versand und Read Positions sind deaktiviert, unverschlüsselte Nachrichten werden weiterhin verworfen und unabhängig funktionierende OpenPGP-Mail bleibt nutzbar.
 - QR-Scanning und das optionale Teilen des privaten Identity-Keys über `<identity-secret/>` sind nicht implementiert. Ein nur über numerisches Linking hinzugefügtes Gerät kann daher zunächst keine weiteren Geräte genehmigen.
 
-### Mail Topics und OpenPGP
+### Mail Topics und MLS
 
-- **OpenPGP.js 6.3.0** als kryptografische Bibliothek; keine eigene Krypto-Implementierung und kein GnuPG.
-- Version-6-Keys mit primärem Ed25519-Schlüssel, genau einem X25519-Encryption-Subkey, genau einer `xmpp:`-User-ID und ohne Ablaufdatum. Andere Key- oder Packet-Profile werden abgelehnt.
-- SEIPD **v2** mit **AES-256 und OCB**, PKESK/SKESK **v6**, Signaturen **v6** mit SHA-256 oder SHA-512. Komprimierte Packets werden nicht erzeugt oder akzeptiert.
-- Getrennte Data- und Recipient-Key-Packets einschließlich Autor, SHA-256-`key-hash` über den 32-Byte-Session-Key sowie Padding nach der Signatur auf ein Vielfaches von **2048 Bytes**.
-- Signierter `<content/>` und signierter/verschlüsselter äußerer `<letter/>`; Signatur-, Absender-, Topic-, Empfänger- und Änderungsprüfung.
+- **MLS-basierte Verschlüsselung** statt OpenPGP: Jeder Topic und Side Thread ist eine eigene MLS-Gruppe. Der Topic Key wird pro Epoche mit dem MLS-Exporter (`"XMPP Mail Topic Key v1"`) abgeleitet und behalten.
+- **Schlüsselhierarchie:** Mail Key (32 Bytes, pro Account, sichert die gespeicherten Topic Keys), Topic Keys (pro Epoche, aus MLS-Exporter), Letter Keys (zufällig, pro Letter), Mail Signature Keys (Ed25519, pro Gerät, durch MailCertificate mit der Identity Key zertifiziert).
+- **Kryptografische Primitive:** AES-256-GCM für versiegelte Daten (Letters, Files, Private Data), AES-256 Key Wrap (RFC 3394) für gewrappte Keys, JWS (RFC 7515, kompakt) mit Ed25519 (RFC 9864) für signierte Dokumente (Records, Letters, Content).
+- **MailCertificate:** TLS-serialisierte Struktur, mit dem Identity Key signiert über `"XMPP-Mail MailCertificate v1"`, bindet den Mail Signature Key eines Geräts an die Account-Identität.
+- **Neue Protokoll Elemente:** `<mail-key/>` (Backup des Mail Keys mit Recovery Code), `<topic-keys/>` (gespeicherte, gewrappte Topic Keys), `<prepare/>`/`<prepared/>` (Vorbereitung eines Letters mit MLS-Proposals), `<post/>` (Letter + Commit in einem Request), `<private/>` (Private Data), `<invitation/>` (KeyPackage-Claims für Mail), `<signing-keys/>` (Service-Signing-Keys), `<limits/>`, `<storage/>`, `<wanted/>`, `<access-lost/>`.
+- **Record-Format:** JWS-signiertes XML mit `typ="xmpp-mail-record"`, `kid` = Daumenprint des Service-Signing-Keys. Entry-ID = SHA-256 über den kompletten JWS.
+- **Letter-Format:** Content und Letter werden getrennt als JWS signiert (`typ="xmpp-mail-content"` bzw. `"xmpp-mail-letter"`), der Letter wird mit AES-256-GCM versiegelt, der Letter Key mit dem Topic Key gewrappt.
 - Topic-Adressen mit 20 zufälligen Zeichen aus `a`–`z` und `0`–`9`; Side-Thread-IDs mit 16 hexadezimalen Zeichen.
-- Detached Service-Signaturen über die exakten Record-Bytes, Entry-ID als SHA-256 des Records, `previous`-Hash-Chain, Nummern und Zeiten sowie Member-/Owner-Übergänge für die implementierten Änderungen.
-- `<post/>`/`<posted/>` (mit `side`-Attribut für Side Threads), Mailbox mit opaken Cursorn, `complete`/`gap`, History-Anfragen, entschlüsselte Letters und Entry-Hash-Receipts (`delivered`/`read`, keine numerischen Gruppenpositionen). Receipts werden nur für geöffnete, lückenlose und nicht als Stranger eingestufte Topics gesendet.
-- Mehrere `<add/>`-Änderungen in einem Letter/Record (XEP 0.0.9), `history='all'` und `history='none'`.
-- **Reseal** (§9.7): Übergabe von Key Packets für frühere Letters an neue Mitglieder (`resealKeys`), inklusive neuer PKESK-Packets für bestehende Session Keys (`resealSessionKey`).
-- **Supply** (§9.8): Nachliefern fehlender Letters an den Topic-Server (`supplyEntries`) sowie Auswertung von `<history-missing/>`-Fehlern.
-- Reactions werden am Ziel-Letter angezeigt und nicht als eigene ungelesene Letters gezählt. Korrekturen werden als bearbeitet markiert; Side Letters erhalten eine eigene, dauerhaft gekennzeichnete Ansicht.
-- Recovery-Codes mit 160 Zufallsbits, Base32-Format, HKDF-Code-ID und Bestätigung neu erzeugter Codes vor der Registrierung. Mail-Backups enthalten binäre Transferable Secret Keys und werden mit dem Code als OpenPGP-Passwort verschlüsselt.
-- Native Speicherung pro Account für Mail-Key, Recovery-Code und Mailbox-Cursor in der vorhandenen SQLite-App-Datenbank.
+- Detached Service-Signaturen über die exakten Record-Bytes, Entry-ID als SHA-256 des JWS, `previous`-Hash-Chain, Nummern und Zeiten sowie Member-/Owner-Übergänge.
+- `<post/>`/`<posted/>`, Mailbox mit opaken Cursorn, `complete`/`gap`, History-Anfragen, entschlüsselte Letters und Entry-Hash-Receipts (`delivered`/`read`).
+- Recovery-Codes mit 160 Zufallsbits, Base32-Format, HKDF-Code-ID. Mail-Backups enthalten den Mail Key (ID + 32 Bytes), verschlüsselt mit AES-256-GCM unter dem mit HKDF (`"XMPP Mail Recovery v1"`) aus dem Recovery Code abgeleiteten Key.
+- Native Speicherung pro Account für Mail-Key, Mail Signature Key, MailCertificate, Recovery-Code und Mailbox-Cursor in der vorhandenen SQLite-App-Datenbank.
 
-Der veröffentlichte Mail-Topics-Testvektor wird in den Tests vollständig geprüft: Bob-Backup und Zertifikat, Alice-/Service-Zertifikate, detached Record-Signatur, Entry-ID, Letter-Entschlüsselung und Content-Signatur.
+Der veröffentlichte Mail-Topics-Testvektor aus der Spezifikation wird in den Tests geprüft: Bob-Backup und Zertifikat, Alice-/Service-Zertifikate, Record-Signatur, Entry-ID, Letter-Entschlüsselung und Content-Signatur. (Die Tests für das neue MLS-basierte Format werden noch ergänzt.)
 
 ### Oberfläche
 
@@ -75,15 +73,15 @@ Der veröffentlichte Mail-Topics-Testvektor wird in den Tests vollständig gepr�
 
 - `src/renderer.ts`: responsive UI, Space-/Channel- und Topic-State.
 - `src/xmpp-service.ts`: Direct-TLS-Login, MLS-Abläufe und Space-/Channel-Routing.
-- `src/mail-service.ts`: Mail-Keys, Certificates, Topics, Posts, Mailbox, Records und Receipts.
-- `src/protocols/openpgp.ts`: profilgebundene OpenPGP.js-Operationen.
-- `src/protocols/mail-topics.ts`: Letter-, Record-, Post-, Mailbox- und History-Wire-Formate.
+- `src/mail-service.ts`: Mail-Keys, MailCertificates, Topics, Posts, Mailbox, Records und Receipts (MLS-basiert).
+- `src/protocols/mail-crypto.ts`: AES-256-GCM, AES-KW, JWS/Ed25519, MailCertificate und HKDF-Operationen.
+- `src/protocols/mail-topics.ts`: Letter-, Record-, Post-, Prepare-, Mailbox- und History-Wire-Formate (`urn:xmpp:mail-topics:1`).
 - `src/protocols/groups.ts`: Spaces, Channels, Logs, Sequenzen und Read Positions.
 - `src/protocols/recovery.ts`: Recovery-Code-Format, HKDF-IDs und XML.
 - `src/direct-tls-connection.ts`: xmpp.js-Adapter für den nativen Socket.
 - `src/tauri.ts`: typisierte native Invoke-Brücke.
 - `src/logger.ts` und `src-tauri/src/logging.rs`: bereinigte Frontend-/Native-Ereignisse, In-App-Puffer und persistente Logdatei.
-- `src-tauri/crates/xmpp-core/`: unabhängiger Rust-Kern für Transport, Identitäten, persistenten State und OpenMLS.
+- `src-tauri/crates/xmpp-core/`: unabhängiger Rust-Kern für Transport, Identitäten, persistenten State, OpenMLS und MLS-Exporter.
 
 ## Verbindungs-Logs
 
@@ -108,9 +106,8 @@ npm run tauri dev
 
 Aktueller Stand:
 
-- `npm test`: **78 Tests bestanden**, einschließlich Transportauswahl über den echten xmpp.js-Connect-Pfad, SRV-Autodetect, MLS-Geräteregistrierung, Device-Linking, Reset-Abläufen, OpenPGP-Roundtrips, veröffentlichter Mail-Vektoren, Receipt-Regeln, Space-Routing, Replay-Ablehnung und Logging-Schutzregeln.
+- `npm test`: **76 Tests bestanden**, einschließlich Transportauswahl über den echten xmpp.js-Connect-Pfad, SRV-Autodetect, MLS-Geräteregistrierung, Device-Linking, Reset-Abläufen, Mail-Krypto (AES-GCM, AES-KW, JWS/Ed25519, HKDF-Testvektoren), Receipt-Regeln, Space-Routing, Replay-Ablehnung und Logging-Schutzregeln.
 - Rust-Core: **22 Tests bestanden** mit echten OpenMLS-Operationen, Zwei-Geräte-Linking, transaktionalem Reset, Mail-State-Persistenz und SRV-Auswahl-/Fallback-Tests.
-- Logging-Modul: **2 Tests bestanden** für bereinigte Einträge und appendierendes Dateilogging.
 - `npm run build`: TypeScript und Vite-Produktionsbuild bestanden.
 
 ### Android und iOS

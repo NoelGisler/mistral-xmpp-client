@@ -826,6 +826,145 @@ impl MlsEngine {
         Ok(BASE64.encode(message.to_bytes()?))
     }
 
+    pub fn create_mail_group(
+        &mut self,
+        account: &str,
+        conversation_jid: &str,
+        group_id: &[u8],
+    ) -> Result<GroupData> {
+        if group_id.len() < 16 {
+            bail!("MLS group ID must contain at least 16 random bytes");
+        }
+        let identity = self.identity(account)?;
+        let signer = self.identities.signature_key(account)?;
+        let certificate = decode_certificate(&identity.certificate)?;
+        let ds_key = SignatureKeyPair::new(SignatureScheme::ED25519)?;
+        let ds_credential = BasicCredential::new(conversation_jid.as_bytes().to_vec()).into();
+        let conversation = XmppConversation::group(conversation_jid.to_owned());
+        let extensions = Extensions::<GroupContext>::from_vec(vec![
+            Extension::ExternalSenders(vec![ExternalSender::new(
+                ds_key.to_public_vec().into(),
+                ds_credential,
+            )]),
+            Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
+                &[
+                    ExtensionType::Unknown(DEVICE_CERTIFICATE_EXTENSION),
+                    ExtensionType::Unknown(XMPP_CONVERSATION_EXTENSION),
+                ],
+                &[],
+                &[CredentialType::Basic],
+            )),
+            Extension::Unknown(
+                XMPP_CONVERSATION_EXTENSION,
+                UnknownExtension(conversation.tls_serialize_detached()?),
+            ),
+        ])?;
+        let config = MlsGroupCreateConfig::builder()
+            .ciphersuite(MLS_CIPHERSUITE)
+            .capabilities(capabilities())
+            .with_group_context_extensions(extensions)
+            .with_leaf_node_extensions(leaf_extensions(&certificate)?)?
+            .use_ratchet_tree_extension(true)
+            .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .padding_size(256)
+            .max_past_epochs(0)
+            .build();
+        let group = MlsGroup::new_with_group_id(
+            self.identities.provider(),
+            &signer,
+            &config,
+            GroupId::from_slice(group_id),
+            credential_with_key(account, &signer),
+        )?;
+        let data = self.group_data(&group, account)?;
+        let key = group_key(group.group_id());
+        self.identities.save_conversation(
+            account,
+            conversation_jid,
+            group.group_id().as_slice(),
+            None,
+        )?;
+        self.conversations
+            .insert(conversation_key(account, conversation_jid), key.clone());
+        self.groups.insert((account.to_owned(), key), group);
+        Ok(data)
+    }
+
+    pub fn export_topic_key(
+        &self,
+        account: &str,
+        conversation_jid: &str,
+    ) -> Result<String> {
+        let group = self.group(account, conversation_jid)?;
+        let exporter = group
+            .export_secret(
+                self.identities.provider().crypto(),
+                "XMPP Mail Topic Key v1",
+                &[],
+                32,
+            )
+            .map_err(|e| anyhow!("MLS exporter failed: {e}"))?;
+        Ok(BASE64.encode(exporter))
+    }
+
+    pub fn create_mail_certificate(
+        &self,
+        account: &str,
+        mail_signature_key: &[u8; 32],
+        not_before: u64,
+    ) -> Result<String> {
+        let identity = self.identity(account)?;
+        let identity_signer = self.identities.identity_key(account)?;
+        let device_id = hex::decode(&identity.device_id)
+            .map_err(|_| anyhow!("invalid device_id hex"))?;
+        let device_id: [u8; 16] = device_id
+            .try_into()
+            .map_err(|_| anyhow!("device_id must be 16 bytes"))?;
+        let identity_public: [u8; 32] = identity_signer
+            .to_public_vec()
+            .try_into()
+            .map_err(|_| anyhow!("identity key must be 32 bytes"))?;
+        let tbs = crate::protocol::MailCertificateTbs {
+            version: 1,
+            account: account.as_bytes().to_vec().into(),
+            device_id,
+            mail_signature_key: *mail_signature_key,
+            identity_key: identity_public,
+            not_before,
+        };
+        let cert = crate::identity::issue_mail_certificate(
+            &tbs,
+            &identity_signer,
+            self.identities.provider().crypto(),
+        )?;
+        Ok(BASE64.encode(cert.tls_serialize_detached()?))
+    }
+
+    pub fn identity_public_key(&self, account: &str) -> Result<String> {
+        let signer = self.identities.identity_key(account)?;
+        Ok(BASE64.encode(signer.to_public_vec()))
+    }
+
+    pub fn export_secret(
+        &self,
+        account: &str,
+        conversation_jid: &str,
+        label: &str,
+        context: &[u8],
+        length: usize,
+    ) -> Result<String> {
+        let group = self.group(account, conversation_jid)?;
+        let secret = group
+            .export_secret(
+                self.identities.provider().crypto(),
+                label,
+                context,
+                length,
+            )
+            .map_err(|e| anyhow!("MLS exporter failed: {e}"))?;
+        Ok(BASE64.encode(secret))
+    }
+
     pub fn pending_tree(&self, account: &str, conversation_jid: &str) -> Result<Option<String>> {
         let group = self.group(account, conversation_jid)?;
         let pending = group

@@ -16,11 +16,12 @@ use tls_codec::{Deserialize as _, Serialize as _};
 use zeroize::Zeroizing;
 
 use crate::{
-    protocol::{DeviceCertificate, DeviceCertificateTbs, LinkedDevice},
+    protocol::{DeviceCertificate, DeviceCertificateTbs, LinkedDevice, MailCertificate, MailCertificateTbs},
     MlsProvider,
 };
 
 const CERTIFICATE_LABEL: &[u8] = b"XMPP-MLS DeviceCertificate v1";
+const MAIL_CERTIFICATE_LABEL: &[u8] = b"XMPP-Mail MailCertificate v1";
 const LINK_COMMIT_LABEL: &[u8] = b"XMPP-MLS Link Commit v1";
 const LINK_NUMBER_LABEL: &[u8] = b"XMPP-MLS Link Number v1";
 
@@ -572,6 +573,29 @@ pub fn issue_certificate(
         .sign(&payload)
         .map_err(|_| anyhow!("identity signing failed"))?;
     Ok(DeviceCertificate {
+        tbs: tbs.clone(),
+        signature: signature
+            .try_into()
+            .map_err(|_| anyhow!("Ed25519 signature must be 64 bytes"))?,
+    })
+}
+
+pub fn issue_mail_certificate(
+    tbs: &MailCertificateTbs,
+    identity: &SignatureKeyPair,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<MailCertificate> {
+    if tbs.version != 1 || tbs.identity_key.as_slice() != identity.to_public_vec() {
+        bail!("mail certificate identity key mismatch");
+    }
+    let mut payload = MAIL_CERTIFICATE_LABEL.to_vec();
+    payload.push(0);
+    payload.extend_from_slice(&tbs.tls_serialize_detached()?);
+    let signature = identity
+        .signer(crypto)
+        .sign(&payload)
+        .map_err(|_| anyhow!("identity signing failed"))?;
+    Ok(MailCertificate {
         tbs: tbs.clone(),
         signature: signature
             .try_into()

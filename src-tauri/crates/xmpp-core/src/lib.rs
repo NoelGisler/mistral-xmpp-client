@@ -11,8 +11,8 @@ pub use discovery::{autodetect, DetectedConnection};
 pub use identity::{DeviceIdentity, IdentityStore, LinkCommitment, LinkNumber, PendingLinkData};
 pub use mls::{CommitData, GroupData, KeyPackageData, MlsEngine, ProcessedData};
 pub use protocol::{
-    ConversationType, DeviceCertificate, DeviceCertificateTbs, LinkedDevice, StanzaBinding,
-    XmppConversation,
+    ConversationType, DeviceCertificate, DeviceCertificateTbs, LinkedDevice, MailCertificate,
+    MailCertificateTbs, StanzaBinding, XmppConversation,
 };
 pub use provider::{JsonCodec, MlsProvider};
 pub use transport::{DirectTlsManager, DirectTlsReadResult};

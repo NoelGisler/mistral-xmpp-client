@@ -23,6 +23,24 @@ pub struct DeviceCertificate {
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TlsSerialize, TlsDeserialize, TlsSize,
 )]
+pub struct MailCertificateTbs {
+    pub version: u8,
+    pub account: VLBytes,
+    pub device_id: [u8; 16],
+    pub mail_signature_key: [u8; 32],
+    pub identity_key: [u8; 32],
+    pub not_before: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub struct MailCertificate {
+    pub tbs: MailCertificateTbs,
+    pub signature: [u8; 64],
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TlsSerialize, TlsDeserialize, TlsSize,
+)]
 pub struct LinkedDevice {
     pub account: VLBytes,
     pub device_id: [u8; 16],
