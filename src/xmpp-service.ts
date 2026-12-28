@@ -54,6 +54,7 @@ import {
 } from "./protocols/groups.js";
 import { isTauri, native } from "./tauri.js";
 import { MailService, type MailSetupChallenge } from "./mail-service.js";
+import { logError, logLine } from "./logger.js";
 
 export type ConnectionStatus = "disconnected" | "connecting" | "connected";
 
@@ -173,7 +174,17 @@ export class XmppService {
     }
     if (!options.password) throw new Error("Ein Passwort ist erforderlich.");
     const domain = account.slice(atIndex + 1);
-    const serviceUrl = await resolveDirectTlsService(options.service, domain);
+    logLine(options.service?.trim()
+      ? "Connect: manueller Direct-TLS-Service"
+      : `Connect: Autodetect für Domain ${domain}`);
+    let serviceUrl: URL;
+    try {
+      serviceUrl = await resolveDirectTlsService(options.service, domain);
+      logLine(`Connect: Ziel ${serviceUrl.hostname}:${serviceUrl.port || 5223}, TLS-Domain ${domain}`);
+    } catch (error) {
+      logError("Connect: Service-Auflösung fehlgeschlagen", error);
+      throw error;
+    }
     if (!isTauri()) {
       throw new Error("Direct TLS und OpenMLS benötigen die native Tauri-Laufzeit.");
     }
@@ -196,19 +207,22 @@ export class XmppService {
       caCertificatePem: options.caCertificatePem,
     });
     installModernSendGuard(xmpp);
+    let stage = "Setup";
 
     xmpp.on("online", (address: any) => {
       if (this.xmpp !== xmpp) return;
+      logLine("Connect: XMPP-Online-Ereignis empfangen");
       this.ownJid = address?.toString?.() ?? xmpp.jid?.toString?.() ?? account;
     });
     xmpp.on("offline", () => {
       if (this.xmpp !== xmpp) return;
+      logLine("Connect: XMPP offline", "WARN");
       this.xmpp = null;
       this.ownJid = "";
       this.account = "";
       this.emitStatus({ status: "disconnected" });
     });
-    xmpp.on("error", (error: unknown) => this.emitError(errorMessage(error)));
+    xmpp.on("error", (error: unknown) => this.emitError(`[${stage}] ${errorMessage(error)}`));
     xmpp.on("stanza", (stanza: Element) => {
       if (stanza.name !== "message" || this.xmpp !== xmpp) return;
       this.stanzaQueue = this.stanzaQueue
@@ -217,19 +231,32 @@ export class XmppService {
     });
 
     try {
+      stage = "XMPP-Login (SASL2/Bind2)";
+      logLine(`Connect: ${stage}`);
       await xmpp.start();
       this.ownJid = xmpp.jid?.toString?.() || this.ownJid || account;
       this.account = bareJid(this.ownJid || account);
+      stage = "MLS-Gerät initialisieren";
+      logLine(`Connect: ${stage}`);
       const replaceKeyPackages = await this.initializeMlsDevice(xmpp);
+      stage = "MLS-KeyPackages erzeugen und publizieren";
+      logLine(`Connect: ${stage}`);
       await this.publishKeyPackages(xmpp, replaceKeyPackages);
+      stage = "Spaces laden";
+      logLine(`Connect: ${stage}`);
       await this.requestSpaceList(xmpp);
+      stage = "Mail initialisieren";
+      logLine(`Connect: ${stage}`);
       await this.mail.initialize(options.recoveryCode, options.mailService).catch((error: unknown) => {
-        this.emitError(errorMessage(error));
+        this.emitError(`[Mail initialisieren] ${errorMessage(error)}`);
         return false;
       });
+      stage = "verbunden";
+      logLine("Connect: abgeschlossen");
       this.emitStatus({ status: "connected", jid: this.ownJid });
       return this.ownJid;
     } catch (error) {
+      logError(`Connect: ${stage} fehlgeschlagen`, error);
       if (this.xmpp === xmpp) this.xmpp = null;
       this.ownJid = "";
       this.account = "";
@@ -913,7 +940,13 @@ export class XmppService {
   }
 
   private iqRequest(xmpp: XmppClient, type: "get" | "set", child: Element, to?: string): Promise<Element> {
-    return xmpp.iqCaller.request(xml("iq", { type, ...(to ? { to } : {}) }, child));
+    const operation = `IQ ${type} ${child.getName()} -> ${to ?? "account"}`;
+    logLine(operation, "DEBUG");
+    return xmpp.iqCaller.request(xml("iq", { type, ...(to ? { to } : {}) }, child))
+      .catch((error: unknown) => {
+        logError(`${operation} fehlgeschlagen`, error);
+        throw error;
+      });
   }
 
   private rememberOwnPlaintext(message: ChatMessage): void {
@@ -933,6 +966,7 @@ export class XmppService {
   }
 
   private emitError(message: string): void {
+    logLine(message, "ERROR");
     for (const listener of this.errorListeners) listener(message);
   }
 }
