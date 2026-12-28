@@ -63,7 +63,7 @@ import { isTauri, native, type DeviceIdentity } from "./tauri.js";
 import { MailService, type MailSetupChallenge } from "./mail-service.js";
 import { logError, logLine } from "./logger.js";
 
-export type ConnectionStatus = "disconnected" | "connecting" | "linking" | "connected";
+export type ConnectionStatus = "disconnected" | "connecting" | "linking" | "degraded" | "connected";
 
 export interface ConnectOptions {
   jid: string;
@@ -75,11 +75,12 @@ export interface ConnectOptions {
   mailService?: string;
   resetIdentity?: boolean;
   resetConfirmation?: string;
+  allowDegraded?: boolean;
 }
 
 export interface ConnectResult {
   jid: string;
-  status: "linking" | "connected";
+  status: "linking" | "degraded" | "connected";
 }
 
 export interface DeviceLinkState {
@@ -152,6 +153,7 @@ export class XmppService {
   private linkRequests = new Map<string, DeviceLinkRequest>();
   private pendingMailOptions: { recoveryCode?: string; mailService?: string } = {};
   private connectionStage = "Setup";
+  private mlsDegraded = false;
   private ownPlaintext = new Map<string, ChatMessage>();
   private sequences = new GroupSequenceTracker();
   private knownSpaces = new Map<string, SpaceListEntry>();
@@ -277,6 +279,7 @@ export class XmppService {
     });
     installModernSendGuard(xmpp);
     this.connectionStage = "Setup";
+    this.mlsDegraded = false;
 
     xmpp.on("online", (address: any) => {
       if (this.xmpp !== xmpp) return;
@@ -290,6 +293,7 @@ export class XmppService {
       this.ownJid = "";
       this.account = "";
       this.clearLinkState();
+      this.mlsDegraded = false;
       this.pendingMailOptions = {};
       this.emitStatus({ status: "disconnected" });
     });
@@ -320,20 +324,14 @@ export class XmppService {
         this.connectionStage = "MLS-Gerät initialisieren";
         logLine(`Connect: ${this.connectionStage}`);
       }
-      const initialization = await this.initializeMlsDevice(xmpp);
-      if (initialization.status === "linking") {
-        this.connectionStage = "MLS-Gerät verknüpfen";
-        logLine("Connect: Warte auf Bestätigung durch ein Bestandsgerät");
-        this.emitStatus({ status: "linking", jid: this.ownJid });
-        return { jid: this.ownJid, status: "linking" };
-      }
-      return await this.completeConnectedSession(xmpp, initialization.replace);
+      return this.completeMlsLogin(xmpp, options.allowDegraded === true);
     } catch (error) {
       logError(`Connect: ${this.connectionStage} fehlgeschlagen`, error);
       if (this.xmpp === xmpp) this.xmpp = null;
       this.ownJid = "";
       this.account = "";
       this.clearLinkState();
+      this.mlsDegraded = false;
       this.pendingMailOptions = {};
       this.emitStatus({ status: "disconnected" });
       try {
@@ -350,6 +348,7 @@ export class XmppService {
     this.ownJid = "";
     this.account = "";
     this.clearLinkState();
+    this.mlsDegraded = false;
     this.pendingMailOptions = {};
     this.activeGroup = null;
     this.ownPlaintext.clear();
@@ -366,11 +365,16 @@ export class XmppService {
     }
   }
 
+  async continueDegraded(): Promise<ConnectResult> {
+    return this.completeDegradedSession(this.requireConnection());
+  }
+
   setActiveGroup(jid: string | null): void {
     this.activeGroup = jid ? normalizeChannelJid(jid) : null;
   }
 
   async markDisplayed(jid: string, seq: number): Promise<void> {
+    if (this.mlsDegraded) return;
     const xmpp = this.requireConnection();
     const route = await this.makeGroupRoute(jid);
     const delivered = this.sequences.position(route.logJid!);
@@ -382,6 +386,9 @@ export class XmppService {
     const xmpp = this.requireConnection();
     const normalized = normalizeSendMessageInput(input);
     const kind = normalized.kind;
+    if (kind !== "mail" && this.mlsDegraded) {
+      throw new Error("MLS ist im eingeschränkten Login nicht verfügbar.");
+    }
     if (kind === "mail") return this.mail.send(normalized);
     const to = kind === "group" ? normalizeChannelJid(normalized.to) : bareJid(normalized.to);
     const route = kind === "group" ? await this.makeGroupRoute(to) : await this.makeDirectRoute(to);
@@ -974,7 +981,50 @@ export class XmppService {
     }
   }
 
+  private async completeMlsLogin(xmpp: XmppClient, allowDegraded: boolean): Promise<ConnectResult> {
+    try {
+      const initialization = await this.initializeMlsDevice(xmpp);
+      if (initialization.status === "linking") {
+        if (allowDegraded) return this.completeDegradedSession(xmpp);
+        this.connectionStage = "MLS-Gerät verknüpfen";
+        logLine("Connect: Warte auf Bestätigung durch ein Bestandsgerät");
+        this.emitStatus({ status: "linking", jid: this.ownJid });
+        return { jid: this.ownJid, status: "linking" };
+      }
+      return await this.completeConnectedSession(xmpp, initialization.replace);
+    } catch (error) {
+      if (!allowDegraded) throw error;
+      logError("Connect: MLS fehlgeschlagen; eingeschränkter Login", error);
+      this.emitError(`MLS nicht verfügbar: ${errorMessage(error)}`);
+      return this.completeDegradedSession(xmpp);
+    }
+  }
+
+  private async completeDegradedSession(xmpp: XmppClient): Promise<ConnectResult> {
+    this.mlsDegraded = true;
+    this.clearLinkState();
+    this.connectionStage = "Spaces laden";
+    logLine("Connect: Eingeschränkter Login ohne MLS", "WARN");
+    logLine(`Connect: ${this.connectionStage}`);
+    await this.requestSpaceList(xmpp).catch((error: unknown) => {
+      this.emitError(`[${this.connectionStage}] ${errorMessage(error)}`);
+    });
+    this.connectionStage = "Mail initialisieren";
+    logLine(`Connect: ${this.connectionStage}`);
+    await this.mail.initialize(
+      this.pendingMailOptions.recoveryCode,
+      this.pendingMailOptions.mailService,
+    ).catch((error: unknown) => {
+      this.emitError(`[${this.connectionStage}] ${errorMessage(error)}`);
+    });
+    this.connectionStage = "eingeschränkt verbunden";
+    logLine(`Connect: ${this.connectionStage}`, "WARN");
+    this.emitStatus({ status: "degraded", jid: this.ownJid });
+    return { jid: this.ownJid, status: "degraded" };
+  }
+
   private async completeConnectedSession(xmpp: XmppClient, replace: boolean): Promise<ConnectResult> {
+    this.mlsDegraded = false;
     this.connectionStage = "MLS-KeyPackages publizieren";
     logLine(`Connect: ${this.connectionStage}`);
     await this.publishKeyPackages(xmpp, replace);

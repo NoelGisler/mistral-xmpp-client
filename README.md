@@ -41,6 +41,7 @@ Ein plattformübergreifender XMPP-Client mit **Tauri 2**, **TypeScript**, **Open
 - **Neues Gerät ohne lokale Identität:** Nach dem normalen Login registriert der Client ein pending Gerät. Auf einem bestehenden Gerät erscheint die Anfrage unter **Geräteverknüpfung**. Nach **Verknüpfung starten** zeigt das neue Gerät einen sechsstelligen Code; dieser wird ausschließlich auf dem Bestandsgerät eingegeben. Erst danach signiert das Bestandsgerät das Zertifikat. Das neue Gerät übernimmt das Zertifikat erst nach ausdrücklicher Bestätigung.
 - **Nonce- und Code-Schutz:** Commitment, Reveal und Codeprüfung laufen nativ in Rust. Nonces sind nur einmal verwendbar, Bestätigungen laufen nach zehn Minuten ab, und ein falscher Code entfernt die pending Registrierung.
 - **Reset bei Verlust:** Der Bereich **Identität verloren? Reset** steht im Login und im Linking-Screen. Er erfordert ein frisches Passwort und die Eingabe von `RESET`. Die neue Identität wird zunächst nur staged gespeichert und ersetzt die lokale Identität erst nach aktivem `<registered/>` auf `<reset-identity/>`. Ein Abbruch lässt die alte Identität unverändert.
+- **Eingeschränkter Login:** Die Login-Option **Bei MLS-/Entschlüsselungsfehlern eingeschränkt anmelden** und die Aktion **Ohne Entschlüsselung fortfahren** im Linking-Screen öffnen die Hauptansicht trotz MLS-Fehlern. Eine dauerhafte Warnung kennzeichnet diesen Modus; MLS-Versand und Read Positions sind deaktiviert, unverschlüsselte Nachrichten werden weiterhin verworfen und unabhängig funktionierende OpenPGP-Mail bleibt nutzbar.
 - QR-Scanning und das optionale Teilen des privaten Identity-Keys über `<identity-secret/>` sind nicht implementiert. Ein nur über numerisches Linking hinzugefügtes Gerät kann daher zunächst keine weiteren Geräte genehmigen.
 
 ### Mail Topics und OpenPGP
@@ -104,7 +105,7 @@ npm run tauri dev
 
 Aktueller Stand:
 
-- `npm test`: **67 Tests bestanden**, einschließlich Transportauswahl über den echten xmpp.js-Connect-Pfad, SRV-Autodetect, MLS-Geräteregistrierung, Device-Linking, Reset-Abläufen, OpenPGP-Roundtrips, veröffentlichter Mail-Vektoren, Receipt-Regeln, Space-Routing, Replay-Ablehnung und Logging-Schutzregeln.
+- `npm test`: **73 Tests bestanden**, einschließlich Transportauswahl über den echten xmpp.js-Connect-Pfad, SRV-Autodetect, MLS-Geräteregistrierung, Device-Linking, Reset-Abläufen, OpenPGP-Roundtrips, veröffentlichter Mail-Vektoren, Receipt-Regeln, Space-Routing, Replay-Ablehnung und Logging-Schutzregeln.
 - Rust-Core: **18 Tests bestanden** mit echten OpenMLS-Operationen, Zwei-Geräte-Linking, transaktionalem Reset, Mail-State-Persistenz und SRV-Auswahl-/Fallback-Tests.
 - Logging-Modul: **2 Tests bestanden** für bereinigte Einträge und appendierendes Dateilogging.
 - `npm run build`: TypeScript und Vite-Produktionsbuild bestanden.

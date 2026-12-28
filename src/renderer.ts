@@ -50,6 +50,7 @@ interface RendererState {
     service: string;
     recoveryCode: string;
     mailService: string;
+    allowDegraded: boolean;
   };
   error: string | null;
   busy: boolean;
@@ -82,6 +83,7 @@ const state: RendererState = {
     service: "",
     recoveryCode: "",
     mailService: "",
+    allowDegraded: false,
   },
   error: null,
   busy: false,
@@ -146,10 +148,10 @@ function activeConversation(): Conversation | null {
 function render(): void {
   const root = byId<HTMLDivElement>("app");
   root.replaceChildren();
-  if (state.status === "connected") renderMain(root);
+  if (state.status === "connected" || state.status === "degraded") renderMain(root);
   else if (state.status === "linking") renderLinking(root);
   else renderLogin(root);
-  if (state.settingsOpen && (state.status === "connected" || state.status === "linking")) {
+  if (state.settingsOpen && (state.status === "connected" || state.status === "degraded" || state.status === "linking")) {
     renderSettings(root);
   }
 }
@@ -167,6 +169,7 @@ function renderLogin(root: HTMLElement): void {
           <label><span>XMPP-Service (leer = automatisch)</span><input id="login-service" placeholder="SRV-Autodetect oder xmpps://example.org:5223" /></label>
           <label><span>Recovery-Code (nur zur Mail-Wiederherstellung)</span><input id="login-recovery" autocomplete="off" placeholder="32 Base32-Zeichen" /></label>
           <label><span>Mail-Service (optional)</span><input id="login-mail-service" placeholder="mail.example.org" /></label>
+          <label class="degraded-option"><input id="login-degraded" type="checkbox" /><span>Bei MLS-/Entschlüsselungsfehlern eingeschränkt anmelden (MLS-Chats nur lesen, kein Klartext-Fallback)</span></label>
           <button id="login-submit" type="submit">Verbinden</button>
         </form>
         <p id="login-error" class="form-error" role="alert" hidden></p>
@@ -184,6 +187,7 @@ function renderLogin(root: HTMLElement): void {
   const serviceInput = byId<HTMLInputElement>("login-service");
   const recoveryInput = byId<HTMLInputElement>("login-recovery");
   const mailServiceInput = byId<HTMLInputElement>("login-mail-service");
+  const degradedInput = byId<HTMLInputElement>("login-degraded");
   const submitButton = byId<HTMLButtonElement>("login-submit");
   const error = byId<HTMLParagraphElement>("login-error");
   jidInput.value = state.login.jid;
@@ -191,7 +195,8 @@ function renderLogin(root: HTMLElement): void {
   serviceInput.value = state.login.service;
   recoveryInput.value = state.login.recoveryCode;
   mailServiceInput.value = state.login.mailService;
-  for (const input of [jidInput, passwordInput, serviceInput, recoveryInput, mailServiceInput]) {
+  degradedInput.checked = state.login.allowDegraded;
+  for (const input of [jidInput, passwordInput, serviceInput, recoveryInput, mailServiceInput, degradedInput]) {
     input.disabled = state.busy;
   }
   submitButton.disabled = state.busy;
@@ -203,6 +208,7 @@ function renderLogin(root: HTMLElement): void {
   serviceInput.addEventListener("input", () => { state.login.service = serviceInput.value; });
   recoveryInput.addEventListener("input", () => { state.login.recoveryCode = recoveryInput.value; });
   mailServiceInput.addEventListener("input", () => { state.login.mailService = mailServiceInput.value; });
+  degradedInput.addEventListener("change", () => { state.login.allowDegraded = degradedInput.checked; });
   byId<HTMLFormElement>("login-form").addEventListener("submit", (event) => {
     event.preventDefault();
     void connect();
@@ -226,7 +232,7 @@ async function connect(reset = false): Promise<void> {
     state.status = result.status;
     state.login.password = "";
     state.login.recoveryCode = "";
-    if (result.status === "connected") {
+    if (result.status !== "linking") {
       state.resetPassword = "";
       state.resetConfirmation = "";
     }
@@ -284,6 +290,7 @@ function renderLinking(root: HTMLElement): void {
         <p id="linking-code-row" class="linking-code-row">Code auf dem Bestandsgerät eingeben: <code id="linking-code" class="linking-code"></code></p>
         <div class="button-row">
           <button id="linking-complete" type="button">Zertifikat prüfen und Gerät aktivieren</button>
+          <button id="linking-degraded" class="secondary-button" type="button">Ohne Entschlüsselung fortfahren</button>
           <button id="linking-retry" class="secondary-button" type="button">Pairing-Code anfordern</button>
           <button id="linking-disconnect" class="secondary-button" type="button">Trennen</button>
           <button id="linking-settings" class="secondary-button" type="button">Einstellungen</button>
@@ -301,6 +308,7 @@ function renderLinking(root: HTMLElement): void {
   const complete = byId<HTMLButtonElement>("linking-complete");
   complete.hidden = !link?.certificateReady;
   complete.disabled = state.busy;
+  byId<HTMLButtonElement>("linking-degraded").disabled = state.busy;
   byId<HTMLButtonElement>("linking-retry").disabled = state.busy;
   byId<HTMLButtonElement>("linking-disconnect").disabled = state.busy;
   byId<HTMLButtonElement>("linking-settings").disabled = state.busy;
@@ -308,6 +316,7 @@ function renderLinking(root: HTMLElement): void {
   error.hidden = !state.error;
   error.textContent = state.error ?? "";
   complete.addEventListener("click", () => { void completeDeviceLink(); });
+  byId<HTMLButtonElement>("linking-degraded").addEventListener("click", () => { void continueDegraded(); });
   byId<HTMLButtonElement>("linking-retry").addEventListener("click", () => { void retryDeviceLink(); });
   byId<HTMLButtonElement>("linking-disconnect").addEventListener("click", () => { void disconnect(); });
   byId<HTMLButtonElement>("linking-settings").addEventListener("click", () => {
@@ -337,6 +346,25 @@ async function completeDeviceLink(): Promise<void> {
   render();
   try {
     const result = await xmppService.completeDeviceLink();
+    state.ownJid = result.jid;
+    state.status = result.status;
+    state.settingsOpen = false;
+    state.resetPassword = "";
+    state.resetConfirmation = "";
+  } catch (error) {
+    state.error = errorMessage(error);
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+async function continueDegraded(): Promise<void> {
+  state.error = null;
+  state.busy = true;
+  render();
+  try {
+    const result = await xmppService.continueDegraded();
     state.ownJid = result.jid;
     state.status = result.status;
     state.settingsOpen = false;
@@ -392,6 +420,7 @@ function renderMain(root: HTMLElement): void {
           <button id="mobile-back-button" class="mobile-back-button secondary-button" type="button" aria-label="Zurück zur Übersicht">←</button>
           <div class="chat-heading"><h1 id="chat-title"></h1><p id="chat-kind"></p></div>
         </header>
+        ${state.status === "degraded" ? `<p class="degraded-warning" role="alert">Eingeschränkter Login: MLS-Nachrichten können nicht zuverlässig entschlüsselt werden und MLS-Versand ist deaktiviert. Unverschlüsselte Nachrichten werden weiterhin verworfen.</p>` : ""}
         <div id="message-list" class="message-list"></div>
         <form id="compose-form" class="compose-form">
           <label id="compose-subject-label" class="compose-subject"><span>Topic</span><input id="compose-subject" readonly /></label>
@@ -524,6 +553,11 @@ function renderNewDeviceSettings(container: HTMLElement): void {
   request.disabled = state.busy;
   request.addEventListener("click", () => { void retryDeviceLink(); });
   actions.append(request);
+  const degraded = element("button", "secondary-button", "Ohne Entschlüsselung fortfahren");
+  degraded.type = "button";
+  degraded.disabled = state.busy;
+  degraded.addEventListener("click", () => { void continueDegraded(); });
+  actions.append(degraded);
   if (link?.certificateReady) {
     const complete = element("button", "", "Zertifikat prüfen und Gerät aktivieren");
     complete.type = "button";
@@ -886,9 +920,11 @@ function renderActiveConversation(): void {
     : "Wähle eine Unterhaltung oder öffne eine neue.";
   composeSubjectLabel.hidden = conversation?.kind !== "mail";
   composeSubject.value = conversation?.kind === "mail" ? conversation.title : "";
+  const mlsUnavailable = state.status === "degraded" && conversation !== null && conversation.kind !== "mail";
   composeBody.value = state.composeBody;
-  composeBody.disabled = !conversation || state.sending;
-  sendButton.disabled = !conversation || state.sending ||
+  composeBody.disabled = !conversation || state.sending || mlsUnavailable;
+  composeBody.placeholder = mlsUnavailable ? "MLS ist im eingeschränkten Login nicht verfügbar." : "Nachricht schreiben…";
+  sendButton.disabled = !conversation || state.sending || mlsUnavailable ||
     (conversation.kind !== "mail" && !conversation.peerJid) ||
     (conversation.kind === "mail" && !conversation.peerJid && !conversation.recipients?.length);
   sendButton.textContent = state.sending ? "Sende…" : "Senden";
@@ -933,6 +969,7 @@ function formatTime(timestamp: string): string {
 async function sendActiveMessage(): Promise<void> {
   const conversation = activeConversation();
   if (!conversation || state.sending) return;
+  if (state.status === "degraded" && conversation.kind !== "mail") return;
   state.sending = true;
   state.error = null;
   render();
