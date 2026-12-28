@@ -23,6 +23,7 @@ interface Conversation extends ConversationIdentity {
 }
 
 type AppTab = "chats" | "spaces" | "mail";
+type PairingRole = "new" | "existing";
 
 interface RendererState {
   status: ConnectionStatus;
@@ -32,6 +33,7 @@ interface RendererState {
   activeId: string | null;
   activeTab: AppTab;
   settingsOpen: boolean;
+  settingsPairingRole: PairingRole;
   mobilePanel: "list" | "chat";
   composeBody: string;
   newKind: ConversationKind;
@@ -65,6 +67,7 @@ const state: RendererState = {
   activeId: null,
   activeTab: "chats",
   settingsOpen: false,
+  settingsPairingRole: "existing",
   mobilePanel: "list",
   composeBody: "",
   newKind: "direct",
@@ -320,6 +323,7 @@ function renderLinking(root: HTMLElement): void {
   byId<HTMLButtonElement>("linking-retry").addEventListener("click", () => { void retryDeviceLink(); });
   byId<HTMLButtonElement>("linking-disconnect").addEventListener("click", () => { void disconnect(); });
   byId<HTMLButtonElement>("linking-settings").addEventListener("click", () => {
+    state.settingsPairingRole = "new";
     state.settingsOpen = true;
     render();
   });
@@ -332,6 +336,20 @@ async function retryDeviceLink(): Promise<void> {
   render();
   try {
     await xmppService.retryDeviceLink();
+  } catch (error) {
+    state.error = errorMessage(error);
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+async function requestNewDevicePairing(): Promise<void> {
+  state.error = null;
+  state.busy = true;
+  render();
+  try {
+    await xmppService.requestNewDevicePairing();
   } catch (error) {
     state.error = errorMessage(error);
   } finally {
@@ -526,12 +544,32 @@ function renderSettings(root: HTMLElement): void {
     error.setAttribute("role", "alert");
     content.append(error);
   }
-  if (state.status === "linking" || xmppService.deviceLinkState !== null) {
+  renderPairingRoleSelector(content);
+  if (state.settingsPairingRole === "new") {
     renderNewDeviceSettings(content);
   } else {
     renderExistingDeviceSettings(content);
   }
   updateLogPanel();
+}
+
+function renderPairingRoleSelector(container: HTMLElement): void {
+  const tabs = element("div", "app-tabs settings-role-tabs");
+  tabs.setAttribute("role", "tablist");
+  tabs.setAttribute("aria-label", "Pairing-Rolle");
+  for (const role of ["new", "existing"] as PairingRole[]) {
+    const selected = state.settingsPairingRole === role;
+    const button = element("button", `app-tab${selected ? " active" : ""}`, role === "new" ? "Neues Gerät" : "Bestehendes Gerät");
+    button.type = "button";
+    button.setAttribute("role", "tab");
+    button.setAttribute("aria-selected", String(selected));
+    button.addEventListener("click", () => {
+      state.settingsPairingRole = role;
+      render();
+    });
+    tabs.append(button);
+  }
+  container.append(tabs);
 }
 
 function renderNewDeviceSettings(container: HTMLElement): void {
@@ -540,6 +578,7 @@ function renderNewDeviceSettings(container: HTMLElement): void {
   section.append(
     element("h3", "settings-section-title", "MLS-Pairing: neues Gerät"),
     element("p", "settings-hint", "Dieses Gerät registriert sich ohne Zertifikat. Nachdem ein bestehendes Gerät bestätigt hat, erscheint hier der sechsstellige Code. Gib ihn auf dem bestehenden Gerät ein."),
+    element("p", "settings-hint", "Diese Rolle benötigt ein frisches Profil ohne vorhandene MLS-Identität. Eine vorhandene Identität wird nicht überschrieben."),
     element("p", "settings-status", link?.message ?? "Pairing wird vorbereitet…"),
   );
   if (link?.code) {
@@ -551,7 +590,7 @@ function renderNewDeviceSettings(container: HTMLElement): void {
   const request = element("button", "secondary-button", link?.code ? "Pairing-Status aktualisieren" : "Pairing-Code anfordern");
   request.type = "button";
   request.disabled = state.busy;
-  request.addEventListener("click", () => { void retryDeviceLink(); });
+  request.addEventListener("click", () => { void requestNewDevicePairing(); });
   actions.append(request);
   const degraded = element("button", "secondary-button", "Ohne Entschlüsselung fortfahren");
   degraded.type = "button";
@@ -1048,6 +1087,8 @@ function upsertMessage(message: IncomingMessage | ChatMessage): void {
 
 xmppService.onStatus((payload) => {
   state.status = payload.status;
+  if (payload.status === "linking") state.settingsPairingRole = "new";
+  else if (payload.status === "connected") state.settingsPairingRole = "existing";
   if (payload.jid) state.ownJid = payload.jid;
   if (payload.status === "disconnected") {
     xmppService.setActiveGroup(null);
@@ -1058,6 +1099,7 @@ xmppService.onStatus((payload) => {
     state.activeTab = "chats";
     state.newKind = "direct";
     state.settingsOpen = false;
+    state.settingsPairingRole = "existing";
     state.mobilePanel = "list";
     state.composeBody = "";
     state.mailSetup = null;
