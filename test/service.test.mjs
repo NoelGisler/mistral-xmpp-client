@@ -63,13 +63,12 @@ test("Versand ohne Verbindung und Disconnect-Status werden behandelt", async () 
   unsubscribe();
 });
 
-test("Ein neues MLS-Gerät wird nach der Geräteliste registriert", async () => {
+test("Ein leerer Server bietet das Konto-Aufsetzen an, ohne etwas zu registrieren", async () => {
   const order = [];
   nativeMock(async (command) => {
     if (command === "logging_write") return;
     order.push(`native:${command}`);
     if (command === "mls_identity") return null;
-    if (command === "mls_initialize") return identity;
     throw new Error(`Unerwarteter Befehl ${command}`);
   });
   const service = new XmppService();
@@ -82,6 +81,62 @@ test("Ein neues MLS-Gerät wird nach der Geräteliste registriert", async () => 
         if (child.getName() === "devices") {
           return xml("iq", { type: "result" }, xml("devices", { xmlns: "urn:xmpp:mls:0" }));
         }
+        throw new Error(`Unerwarteter IQ ${child.getName()}`);
+      },
+    },
+  };
+  try {
+    assert.deepEqual(await service.initializeMlsDevice(xmpp), { status: "linking" });
+    assert.deepEqual(order, ["native:mls_identity", "devices"]);
+    assert.equal(service.deviceLinkState.canCreateIdentity, true);
+    assert.match(service.deviceLinkState.message, /Konto mit diesem Gerät auf/);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test("Eine vorhandene lokale Identität wird bei leerem Server nicht automatisch registriert", async () => {
+  nativeMock(async (command) => {
+    if (command === "logging_write") return;
+    if (command === "mls_identity") return identity;
+    throw new Error(`Unerwarteter Befehl ${command}`);
+  });
+  const service = new XmppService();
+  service.account = identity.account;
+  const xmpp = {
+    iqCaller: {
+      request: async (iq) => {
+        const child = iq.getChildElements()[0];
+        if (child.getName() === "devices") {
+          return xml("iq", { type: "result" }, xml("devices", { xmlns: "urn:xmpp:mls:0" }));
+        }
+        throw new Error(`Unerwarteter IQ ${child.getName()}`);
+      },
+    },
+  };
+  try {
+    assert.deepEqual(await service.initializeMlsDevice(xmpp), { status: "linking" });
+    assert.equal(service.deviceLinkState.canCreateIdentity, true);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test("Das Konto wird erst auf ausdrücklichen Auftrag eingerichtet und registriert", async () => {
+  const order = [];
+  nativeMock(async (command) => {
+    if (command === "logging_write") return;
+    order.push(`native:${command}`);
+    if (command === "mls_initialize") return identity;
+    throw new Error(`Unerwarteter Befehl ${command}`);
+  });
+  const service = new XmppService();
+  service.account = identity.account;
+  const xmpp = {
+    iqCaller: {
+      request: async (iq) => {
+        const child = iq.getChildElements()[0];
+        order.push(child.getName());
         if (child.getName() === "register") {
           assert.equal(child.attrs.device, identity.device_id);
           assert.equal(child.attrs["identity-key"], identity.identity_public_key);
@@ -92,14 +147,15 @@ test("Ein neues MLS-Gerät wird nach der Geräteliste registriert", async () => 
       },
     },
   };
+  service.xmpp = xmpp;
+  service.completeConnectedSession = async () => ({ jid: "alice@a.example/phone", status: "connected" });
   try {
-    assert.deepEqual(await service.initializeMlsDevice(xmpp), { status: "ready", replace: false });
-    assert.deepEqual(order, [
-      "native:mls_identity",
-      "devices",
-      "native:mls_initialize",
-      "register",
-    ]);
+    assert.deepEqual(
+      await service.createMlsIdentity(),
+      { jid: "alice@a.example/phone", status: "connected" },
+    );
+    assert.deepEqual(order, ["native:mls_initialize", "register"]);
+    assert.equal(service.deviceLinkState, null);
   } finally {
     delete globalThis.window;
   }

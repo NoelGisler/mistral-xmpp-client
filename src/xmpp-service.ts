@@ -86,6 +86,7 @@ export interface DeviceLinkState {
   deviceId: string;
   code: string | null;
   certificateReady: boolean;
+  canCreateIdentity: boolean;
   message: string;
 }
 
@@ -1088,15 +1089,8 @@ export class XmppService {
       throw new Error("MLS-Geräteliste ist ohne Identity-Key unvollständig.");
     }
 
-    const identity = localIdentity ?? await native.mlsInitialize(this.account);
-    const registration = await this.iqRequest(xmpp, "set", buildRegister(identity));
-    const registered = requireMlsChild(registration, "registered");
-    if (registered.attrs.status !== "active") {
-      throw new Error(
-        `MLS-Gerät wurde nicht aktiviert (Status: ${registered.attrs.status ?? "unbekannt"}).`,
-      );
-    }
-    return { status: "ready", replace: false };
+    this.prepareIdentityCreationPrompt();
+    return { status: "linking" };
   }
 
   private prepareDeviceLinkPrompt(deviceList: MlsDeviceList, requiresReset = false): void {
@@ -1107,11 +1101,44 @@ export class XmppService {
       deviceId: "",
       code: null,
       certificateReady: false,
+      canCreateIdentity: false,
       message: requiresReset
         ? "Auf dem Server ist eine andere Identität registriert. Lösche in den Einstellungen mit dem roten Knopf nur die Daten auf diesem Gerät, um den Pairing-Code zu sehen. Die Geräte auf dem Server bleiben dabei unverändert."
         : "Auf dem Server ist bereits MLS registriert. Möchtest du den Code anzeigen und dieses Gerät damit pairen?",
     };
     this.emitDeviceLink();
+  }
+
+  private prepareIdentityCreationPrompt(): void {
+    this.linkIdentityKey = null;
+    this.linkCertificate = null;
+    this.deviceLink = {
+      deviceId: "",
+      code: null,
+      certificateReady: false,
+      canCreateIdentity: true,
+      message: "Für dein Konto gibt es auf dem Server noch keine Verschlüsselung. Setze dein Konto mit diesem Gerät auf, um verschlüsselt zu chatten.",
+    };
+    this.emitDeviceLink();
+  }
+
+  async createMlsIdentity(): Promise<ConnectResult> {
+    const xmpp = this.requireConnection();
+    this.connectionStage = "Konto mit diesem Gerät aufsetzen";
+    logLine(`Connect: ${this.connectionStage}`);
+    const identity = await native.mlsInitialize(this.account);
+    const registration = await this.iqRequest(xmpp, "set", buildRegister(identity));
+    const registered = requireMlsChild(registration, "registered");
+    if (registered.attrs.status !== "active") {
+      throw new Error(`MLS-Gerät wurde nicht aktiviert (Status: ${registered.attrs.status ?? "unbekannt"}).`);
+    }
+    this.clearLinkState();
+    try {
+      return await this.completeConnectedSession(xmpp, false);
+    } catch (error) {
+      await this.disconnect();
+      throw error;
+    }
   }
 
   private async beginDeviceLink(
@@ -1132,6 +1159,7 @@ export class XmppService {
         deviceId: pending.device_id,
         code: null,
         certificateReady: true,
+        canCreateIdentity: false,
         message: "Das Bestandsgerät hat das Zertifikat ausgestellt. Prüfe und bestätige die Übernahme.",
       };
       this.emitDeviceLink();
@@ -1154,6 +1182,7 @@ export class XmppService {
       deviceId: pending.device_id,
       code: existingCode,
       certificateReady: false,
+      canCreateIdentity: false,
       message: existingCode
         ? "Gib diesen Code auf dem Bestandsgerät ein."
         : "Anfrage gesendet. Starte die Bestätigung auf einem bestehenden Gerät.",

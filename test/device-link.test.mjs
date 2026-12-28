@@ -74,6 +74,7 @@ test("Neues Gerät reveals, zeigt den Code und bestätigt das Zertifikat ausdrü
     deviceId: pending.device_id,
     code: null,
     certificateReady: false,
+    canCreateIdentity: false,
     message: "waiting",
   };
   service.linkIdentityKey = identity.identity_public_key;
@@ -135,6 +136,7 @@ test("Pairing-Statusaktualisierung erhält den angezeigten Code", async () => {
     deviceId: pending.device_id,
     code: "827 876",
     certificateReady: false,
+    canCreateIdentity: false,
     message: "Gib diesen Code auf dem Bestandsgerät ein.",
   };
   service.linkIdentityKey = identity.identity_public_key;

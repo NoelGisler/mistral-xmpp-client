@@ -287,6 +287,7 @@ function renderLinking(root: HTMLElement): void {
         <p id="linking-code-row" class="linking-code-row">Code auf dem Bestandsgerät eingeben: <code id="linking-code" class="linking-code"></code></p>
         <div class="button-row">
           <button id="linking-complete" type="button">Zertifikat prüfen und Gerät aktivieren</button>
+          <button id="linking-create" type="button">Konto mit diesem Gerät aufsetzen</button>
           <button id="linking-degraded" class="secondary-button" type="button">Ohne Entschlüsselung fortfahren</button>
           <button id="linking-retry" class="secondary-button" type="button">${link?.deviceId ? "Pairing-Status aktualisieren" : "Code anzeigen und pairen"}</button>
           <button id="linking-disconnect" class="secondary-button" type="button">Trennen</button>
@@ -305,14 +306,20 @@ function renderLinking(root: HTMLElement): void {
   const complete = byId<HTMLButtonElement>("linking-complete");
   complete.hidden = !link?.certificateReady;
   complete.disabled = state.busy;
+  const create = byId<HTMLButtonElement>("linking-create");
+  create.hidden = !link?.canCreateIdentity;
+  create.disabled = state.busy;
   byId<HTMLButtonElement>("linking-degraded").disabled = state.busy;
-  byId<HTMLButtonElement>("linking-retry").disabled = state.busy;
+  const retry = byId<HTMLButtonElement>("linking-retry");
+  retry.hidden = Boolean(link?.canCreateIdentity);
+  retry.disabled = state.busy;
   byId<HTMLButtonElement>("linking-disconnect").disabled = state.busy;
   byId<HTMLButtonElement>("linking-settings").disabled = state.busy;
   const error = byId<HTMLParagraphElement>("login-error");
   error.hidden = !state.error;
   error.textContent = state.error ?? "";
   complete.addEventListener("click", () => { void completeDeviceLink(); });
+  create.addEventListener("click", () => { void createIdentity(); });
   byId<HTMLButtonElement>("linking-degraded").addEventListener("click", () => { void continueDegraded(); });
   byId<HTMLButtonElement>("linking-retry").addEventListener("click", () => { void retryDeviceLink(); });
   byId<HTMLButtonElement>("linking-disconnect").addEventListener("click", () => { void disconnect(); });
@@ -344,6 +351,23 @@ async function requestNewDevicePairing(): Promise<void> {
   render();
   try {
     await xmppService.requestNewDevicePairing();
+  } catch (error) {
+    state.error = errorMessage(error);
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+async function createIdentity(): Promise<void> {
+  state.error = null;
+  state.busy = true;
+  render();
+  try {
+    const result = await xmppService.createMlsIdentity();
+    state.ownJid = result.jid;
+    state.status = result.status;
+    state.settingsOpen = false;
   } catch (error) {
     state.error = errorMessage(error);
   } finally {
@@ -569,6 +593,21 @@ function renderPairingRoleSelector(container: HTMLElement): void {
 function renderNewDeviceSettings(container: HTMLElement): void {
   const link = xmppService.deviceLinkState;
   const section = element("section", "settings-section");
+  if (link?.canCreateIdentity) {
+    section.append(
+      element("h3", "settings-section-title", "Konto aufsetzen"),
+      element("p", "settings-hint", link.message),
+    );
+    const actions = element("div", "button-row");
+    const create = element("button", "", "Konto mit diesem Gerät aufsetzen");
+    create.type = "button";
+    create.disabled = state.busy;
+    create.addEventListener("click", () => { void createIdentity(); });
+    actions.append(create);
+    section.append(actions);
+    container.append(section);
+    return;
+  }
   section.append(
     element("h3", "settings-section-title", "MLS-Pairing: neues Gerät"),
     element("p", "settings-hint", "Dieses Gerät registriert sich ohne Zertifikat. Nachdem ein bestehendes Gerät bestätigt hat, erscheint hier der sechsstellige Code. Gib ihn auf dem bestehenden Gerät ein."),
