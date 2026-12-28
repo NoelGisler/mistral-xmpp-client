@@ -1080,15 +1080,31 @@ export class XmppService {
         throw new Error(`Geräteverknüpfung wurde nicht als pending registriert (Status: ${registered.attrs.status ?? "unbekannt"}).`);
       }
     }
+    const existingCode = this.deviceLink?.deviceId === pending.device_id
+      ? this.deviceLink.code
+      : null;
     this.linkIdentityKey = identityKey;
     this.linkCertificate = null;
     this.deviceLink = {
       deviceId: pending.device_id,
-      code: null,
+      code: existingCode,
       certificateReady: false,
-      message: "Anfrage gesendet. Starte die Bestätigung auf einem bestehenden Gerät.",
+      message: existingCode
+        ? "Gib diesen Code auf dem Bestandsgerät ein."
+        : "Anfrage gesendet. Starte die Bestätigung auf einem bestehenden Gerät.",
     };
     this.emitDeviceLink();
+  }
+
+  async refreshDeviceLinkRequests(): Promise<void> {
+    const xmpp = this.requireConnection();
+    const identity = await native.mlsIdentity(this.account);
+    const response = await this.iqRequest(
+      xmpp,
+      "get",
+      buildDevicesRequest(identity?.device_id),
+    );
+    await this.handleDeviceListNotification(response);
   }
 
   async retryDeviceLink(): Promise<void> {

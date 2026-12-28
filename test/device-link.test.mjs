@@ -114,6 +114,39 @@ test("Neues Gerät reveals, zeigt den Code und bestätigt das Zertifikat ausdrü
   }
 });
 
+test("Pairing-Statusaktualisierung erhält den angezeigten Code", async () => {
+  nativeMock(async (command) => {
+    if (command === "mls_pending_link") return pending;
+    throw new Error(`Unerwarteter Befehl ${command}`);
+  });
+  const xmpp = {
+    iqCaller: {
+      request: async () => xml("iq", { type: "result" }, xml("devices", {
+        xmlns: "urn:xmpp:mls:0",
+        "identity-key": identity.identity_public_key,
+      }, xml("device", {
+        id: pending.device_id,
+        status: "pending",
+      }))),
+    },
+  };
+  const service = serviceWith(xmpp);
+  service.deviceLink = {
+    deviceId: pending.device_id,
+    code: "827 876",
+    certificateReady: false,
+    message: "Gib diesen Code auf dem Bestandsgerät ein.",
+  };
+  service.linkIdentityKey = identity.identity_public_key;
+  try {
+    await service.retryDeviceLink();
+    assert.equal(service.deviceLinkState.code, "827 876");
+    assert.equal(service.deviceLinkState.certificateReady, false);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
 test("Bestandsgerät bestätigt erst nach Reveal und eingegebenem Code", async () => {
   const order = [];
   nativeMock(async (command, args) => {
@@ -229,6 +262,45 @@ test("Bestandsgerät übernimmt pending Anfragen aus der Login-Geräteliste", as
   const service = serviceWith(xmpp);
   try {
     assert.deepEqual(await service.initializeMlsDevice(xmpp), { status: "ready", replace: false });
+    assert.equal(service.deviceLinkRequests.length, 1);
+    assert.equal(service.deviceLinkRequests[0].deviceId, pending.device_id);
+    assert.equal(service.deviceLinkRequests[0].stage, "pending");
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test("Settings aktualisiert Pairing-Anfragen über die Geräteliste", async () => {
+  nativeMock(async (command) => {
+    if (command === "mls_identity") return identity;
+    throw new Error(`Unerwarteter Befehl ${command}`);
+  });
+  const xmpp = {
+    iqCaller: {
+      request: async (iq) => {
+        const request = iq.getChildElements()[0];
+        assert.equal(request.getName(), "devices");
+        assert.equal(request.attrs.device, identity.device_id);
+        return xml("iq", { type: "result" }, xml("devices", {
+          xmlns: "urn:xmpp:mls:0",
+          "identity-key": identity.identity_public_key,
+        },
+          xml("device", { id: identity.device_id, status: "active" }),
+          xml("device", {
+            id: pending.device_id,
+            status: "pending",
+            name: "Neues Gerät",
+          },
+            xml("signature-key", { scheme: "0x0807" }, pending.signature_public_key),
+            xml("commitment", {}, pending.commitment),
+          ),
+        ));
+      },
+    },
+  };
+  const service = serviceWith(xmpp);
+  try {
+    await service.refreshDeviceLinkRequests();
     assert.equal(service.deviceLinkRequests.length, 1);
     assert.equal(service.deviceLinkRequests[0].deviceId, pending.device_id);
     assert.equal(service.deviceLinkRequests[0].stage, "pending");

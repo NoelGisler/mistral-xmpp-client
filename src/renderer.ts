@@ -22,12 +22,16 @@ interface Conversation extends ConversationIdentity {
   messages: ChatMessage[];
 }
 
+type AppTab = "chats" | "spaces" | "mail";
+
 interface RendererState {
   status: ConnectionStatus;
   ownJid: string;
   conversations: Map<string, Conversation>;
   spaces: SpaceListEntry[];
   activeId: string | null;
+  activeTab: AppTab;
+  settingsOpen: boolean;
   mobilePanel: "list" | "chat";
   composeBody: string;
   newKind: ConversationKind;
@@ -58,6 +62,8 @@ const state: RendererState = {
   conversations: new Map(),
   spaces: [],
   activeId: null,
+  activeTab: "chats",
+  settingsOpen: false,
   mobilePanel: "list",
   composeBody: "",
   newKind: "direct",
@@ -83,10 +89,26 @@ const state: RendererState = {
 };
 
 const kindLabels: Record<ConversationKind, string> = {
-  direct: "Nachrichten",
+  direct: "Chats",
   group: "Spaces",
-  mail: "Mail Topics",
+  mail: "Mail",
 };
+
+const tabKinds: Record<AppTab, ConversationKind> = {
+  chats: "direct",
+  spaces: "group",
+  mail: "mail",
+};
+
+const tabLabels: Record<AppTab, string> = {
+  chats: "Chats",
+  spaces: "Spaces",
+  mail: "Mail",
+};
+
+function tabForKind(kind: ConversationKind): AppTab {
+  return kind === "direct" ? "chats" : kind === "group" ? "spaces" : "mail";
+}
 
 function element<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -117,7 +139,8 @@ function updateLogPanel(): void {
 }
 
 function activeConversation(): Conversation | null {
-  return state.activeId ? state.conversations.get(state.activeId) ?? null : null;
+  const conversation = state.activeId ? state.conversations.get(state.activeId) ?? null : null;
+  return conversation?.kind === tabKinds[state.activeTab] ? conversation : null;
 }
 
 function render(): void {
@@ -126,6 +149,9 @@ function render(): void {
   if (state.status === "connected") renderMain(root);
   else if (state.status === "linking") renderLinking(root);
   else renderLogin(root);
+  if (state.settingsOpen && (state.status === "connected" || state.status === "linking")) {
+    renderSettings(root);
+  }
 }
 
 function renderLogin(root: HTMLElement): void {
@@ -258,8 +284,9 @@ function renderLinking(root: HTMLElement): void {
         <p id="linking-code-row" class="linking-code-row">Code auf dem Bestandsgerät eingeben: <code id="linking-code" class="linking-code"></code></p>
         <div class="button-row">
           <button id="linking-complete" type="button">Zertifikat prüfen und Gerät aktivieren</button>
-          <button id="linking-retry" class="secondary-button" type="button">Status aktualisieren</button>
+          <button id="linking-retry" class="secondary-button" type="button">Pairing-Code anfordern</button>
           <button id="linking-disconnect" class="secondary-button" type="button">Trennen</button>
+          <button id="linking-settings" class="secondary-button" type="button">Einstellungen</button>
         </div>
         <p id="login-error" class="form-error" role="alert" hidden></p>
         ${renderResetForm()}
@@ -276,12 +303,17 @@ function renderLinking(root: HTMLElement): void {
   complete.disabled = state.busy;
   byId<HTMLButtonElement>("linking-retry").disabled = state.busy;
   byId<HTMLButtonElement>("linking-disconnect").disabled = state.busy;
+  byId<HTMLButtonElement>("linking-settings").disabled = state.busy;
   const error = byId<HTMLParagraphElement>("login-error");
   error.hidden = !state.error;
   error.textContent = state.error ?? "";
   complete.addEventListener("click", () => { void completeDeviceLink(); });
   byId<HTMLButtonElement>("linking-retry").addEventListener("click", () => { void retryDeviceLink(); });
   byId<HTMLButtonElement>("linking-disconnect").addEventListener("click", () => { void disconnect(); });
+  byId<HTMLButtonElement>("linking-settings").addEventListener("click", () => {
+    state.settingsOpen = true;
+    render();
+  });
   installResetForm();
 }
 
@@ -307,6 +339,7 @@ async function completeDeviceLink(): Promise<void> {
     const result = await xmppService.completeDeviceLink();
     state.ownJid = result.jid;
     state.status = result.status;
+    state.settingsOpen = false;
     state.resetPassword = "";
     state.resetConfirmation = "";
   } catch (error) {
@@ -333,13 +366,17 @@ function renderMain(root: HTMLElement): void {
       <aside class="sidebar">
         <div class="account-panel">
           <div><span class="account-label">Angemeldet als</span><div id="own-jid" class="own-jid"></div></div>
-          <button id="disconnect-button" class="secondary-button" type="button">Trennen</button>
+          <div class="account-actions">
+            <button id="settings-button" class="secondary-button" type="button">Einstellungen</button>
+            <button id="disconnect-button" class="secondary-button" type="button">Trennen</button>
+          </div>
         </div>
+        <nav class="app-tabs" role="tablist" aria-label="Bereiche">${tabButtonsHtml()}</nav>
         <div id="mail-setup"></div>
-        <div id="conversation-sections" class="conversation-sections"></div>
+        <div id="conversation-sections" class="conversation-sections" role="tabpanel"></div>
         <form id="new-conversation" class="new-conversation">
-          <h2>Unterhaltung öffnen</h2>
-          <label><span>Bereich</span><select id="new-kind">
+          <h2 id="new-conversation-title">Unterhaltung öffnen</h2>
+          <label id="new-kind-label" hidden><span>Bereich</span><select id="new-kind">
             <option value="direct">Nachricht</option>
             <option value="group">Space / Gruppe</option>
             <option value="mail">Mail Topic</option>
@@ -347,7 +384,7 @@ function renderMain(root: HTMLElement): void {
           <label><span id="new-target-label-text">JID</span><input id="new-target" required /></label>
           <label id="new-recipients-label"><span>Empfänger (kommagetrennt)</span><input id="new-recipients" /></label>
           <label id="new-subject-label"><span id="new-subject-label-text">Subject</span><input id="new-subject" /></label>
-          <button class="secondary-button" type="submit">Öffnen / Erstellen</button>
+          <button id="new-conversation-submit" class="secondary-button" type="submit">Öffnen / Erstellen</button>
         </form>
       </aside>
       <main class="chat-panel">
@@ -363,23 +400,23 @@ function renderMain(root: HTMLElement): void {
         </form>
       </main>
     </div>
-    <section id="link-requests" class="link-requests" hidden></section>
     <p id="error-banner" class="error-banner" role="alert" hidden></p>
-    <details class="log-panel">
-      <summary>Logs</summary>
-      <pre id="log-panel"></pre>
-    </details>
   `;
   byId<HTMLDivElement>("own-jid").textContent = state.ownJid;
   const errorBanner = byId<HTMLParagraphElement>("error-banner");
   errorBanner.hidden = !state.error;
   errorBanner.textContent = state.error ?? "";
-  renderMailSetup(byId<HTMLDivElement>("mail-setup"));
+  renderTabNavigation();
+  if (state.activeTab === "mail") renderMailSetup(byId<HTMLDivElement>("mail-setup"));
   const sections = byId<HTMLDivElement>("conversation-sections");
-  renderConversationSection(sections, "direct");
-  renderSpaceSections(sections);
-  renderConversationSection(sections, "mail");
+  if (state.activeTab === "chats") renderConversationSection(sections, "direct");
+  else if (state.activeTab === "spaces") renderSpaceSections(sections);
+  else renderConversationSection(sections, "mail");
   setupNewConversationForm();
+  byId<HTMLButtonElement>("settings-button").addEventListener("click", () => {
+    state.settingsOpen = true;
+    render();
+  });
   byId<HTMLButtonElement>("disconnect-button").addEventListener("click", () => {
     void disconnect();
   });
@@ -389,18 +426,157 @@ function renderMain(root: HTMLElement): void {
     render();
   });
   renderActiveConversation();
-  renderLinkRequests();
+}
+
+function tabButtonsHtml(): string {
+  return (Object.keys(tabLabels) as AppTab[]).map((tab) => {
+    const kind = tabKinds[tab];
+    const count = Array.from(state.conversations.values()).filter((conversation) => conversation.kind === kind).length;
+    const selected = state.activeTab === tab;
+    return `<button id="tab-${tab}" class="app-tab${selected ? " active" : ""}" type="button" role="tab" aria-selected="${selected}" aria-controls="conversation-sections">${tabLabels[tab]}<span class="tab-count">${count}</span></button>`;
+  }).join("");
+}
+
+function renderTabNavigation(): void {
+  for (const tab of Object.keys(tabLabels) as AppTab[]) {
+    byId<HTMLButtonElement>(`tab-${tab}`).addEventListener("click", () => switchTab(tab));
+  }
+}
+
+function switchTab(tab: AppTab): void {
+  state.activeTab = tab;
+  state.newKind = tabKinds[tab];
+  state.newTarget = "";
+  state.newSubject = "";
+  state.newRecipients = "";
+  state.composeBody = "";
+  state.mobilePanel = "list";
+  state.error = null;
+  if (activeConversation() === null) {
+    state.activeId = Array.from(state.conversations.values())
+      .find((conversation) => conversation.kind === tabKinds[tab])?.id ?? null;
+  }
+  const active = activeConversation();
+  xmppService.setActiveGroup(active?.kind === "group" ? active.peerJid : null);
+  render();
+}
+
+function renderSettings(root: HTMLElement): void {
+  const backdrop = element("div", "settings-backdrop");
+  const panel = element("section", "settings-panel");
+  panel.setAttribute("role", "dialog");
+  panel.setAttribute("aria-modal", "true");
+  panel.setAttribute("aria-labelledby", "settings-title");
+  const header = element("header", "settings-header");
+  const title = element("h2", "", "Einstellungen");
+  title.id = "settings-title";
+  const close = element("button", "secondary-button", "Schließen");
+  close.type = "button";
+  header.append(title, close);
+  const content = element("div", "settings-content");
+  const logs = element("details", "log-panel settings-logs");
+  logs.open = true;
+  logs.append(
+    element("summary", "", "Verbindungs-Logs"),
+    element("pre", "", ""),
+  );
+  logs.querySelector("pre")!.id = "log-panel";
+  panel.append(header, content, logs);
+  backdrop.append(panel);
+  root.append(backdrop);
+  const closeSettings = () => {
+    state.settingsOpen = false;
+    render();
+  };
+  close.addEventListener("click", closeSettings);
+  backdrop.addEventListener("click", (event) => {
+    if (event.target === backdrop) closeSettings();
+  });
+  if (state.error) {
+    const error = element("p", "form-error", state.error);
+    error.setAttribute("role", "alert");
+    content.append(error);
+  }
+  if (state.status === "linking" || xmppService.deviceLinkState !== null) {
+    renderNewDeviceSettings(content);
+  } else {
+    renderExistingDeviceSettings(content);
+  }
   updateLogPanel();
+}
+
+function renderNewDeviceSettings(container: HTMLElement): void {
+  const link = xmppService.deviceLinkState;
+  const section = element("section", "settings-section");
+  section.append(
+    element("h3", "settings-section-title", "MLS-Pairing: neues Gerät"),
+    element("p", "settings-hint", "Dieses Gerät registriert sich ohne Zertifikat. Nachdem ein bestehendes Gerät bestätigt hat, erscheint hier der sechsstellige Code. Gib ihn auf dem bestehenden Gerät ein."),
+    element("p", "settings-status", link?.message ?? "Pairing wird vorbereitet…"),
+  );
+  if (link?.code) {
+    const codeRow = element("p", "linking-code-row", "Code auf dem bestehenden Gerät eingeben: ");
+    codeRow.append(element("code", "linking-code", link.code));
+    section.append(codeRow);
+  }
+  const actions = element("div", "button-row");
+  const request = element("button", "secondary-button", link?.code ? "Pairing-Status aktualisieren" : "Pairing-Code anfordern");
+  request.type = "button";
+  request.disabled = state.busy;
+  request.addEventListener("click", () => { void retryDeviceLink(); });
+  actions.append(request);
+  if (link?.certificateReady) {
+    const complete = element("button", "", "Zertifikat prüfen und Gerät aktivieren");
+    complete.type = "button";
+    complete.disabled = state.busy;
+    complete.addEventListener("click", () => { void completeDeviceLink(); });
+    actions.append(complete);
+  }
+  section.append(actions);
+  container.append(section);
+}
+
+function renderExistingDeviceSettings(container: HTMLElement): void {
+  const section = element("section", "settings-section");
+  section.append(
+    element("h3", "settings-section-title", "MLS-Pairing: bestehendes Gerät"),
+    element("p", "settings-hint", "Neue Geräte erscheinen nach ihrer Registrierung hier. Der sechsstellige Code wird auf dem neuen Gerät angezeigt und ausschließlich hier eingegeben."),
+  );
+  const refresh = element("button", "secondary-button", "Pairing-Anfragen aktualisieren");
+  refresh.type = "button";
+  refresh.disabled = state.busy;
+  refresh.addEventListener("click", () => { void refreshPairingRequests(); });
+  section.append(refresh);
+  const requests = element("div", "link-requests settings-link-requests");
+  requests.id = "link-requests";
+  section.append(requests);
+  container.append(section);
+  renderLinkRequests();
+}
+
+async function refreshPairingRequests(): Promise<void> {
+  state.error = null;
+  state.busy = true;
+  render();
+  try {
+    await xmppService.refreshDeviceLinkRequests();
+  } catch (error) {
+    state.error = errorMessage(error);
+  } finally {
+    state.busy = false;
+    render();
+  }
 }
 
 function renderLinkRequests(): void {
   const container = document.getElementById("link-requests");
   if (!container) return;
   const requests = xmppService.deviceLinkRequests;
-  container.hidden = requests.length === 0;
   container.replaceChildren();
-  if (requests.length === 0) return;
-  container.append(element("h2", "section-heading", "Geräteverknüpfung"));
+  container.append(element("h3", "settings-section-title", "Pairing-Anfragen"));
+  if (requests.length === 0) {
+    container.append(element("p", "settings-hint", "Keine pending Pairing-Anfragen. Ein neues Gerät muss sich zuerst registrieren."));
+    return;
+  }
   for (const request of requests) {
     const article = element("article", "link-request");
     article.append(
@@ -409,6 +585,7 @@ function renderLinkRequests(): void {
     );
     if (request.stage === "pending") {
       const button = element("button", "secondary-button", "Verknüpfung starten");
+      button.disabled = state.busy;
       button.addEventListener("click", () => { void beginDeviceApproval(request.deviceId); });
       article.append(button);
     } else if (request.stage === "confirm-sent") {
@@ -544,6 +721,10 @@ function setupNewConversationForm(): void {
   target.value = state.newTarget;
   subject.value = state.newSubject;
   recipients.value = state.newRecipients;
+  byId<HTMLHeadingElement>("new-conversation-title").textContent = state.newKind === "group"
+    ? "Space erstellen oder öffnen"
+    : state.newKind === "mail" ? "Mail Topic öffnen" : "Chat öffnen";
+  byId<HTMLButtonElement>("new-conversation-submit").textContent = state.newKind === "group" ? "Erstellen / Öffnen" : "Öffnen";
   byId<HTMLSpanElement>("new-target-label-text").textContent = state.newKind === "group"
     ? "Volle Channel-JID oder Group-Service für neuen Space"
     : state.newKind === "mail" ? "Mail-Service (optional)" : "JID";
@@ -630,6 +811,8 @@ function conversationButton(conversation: Conversation): HTMLButtonElement {
     element("span", "conversation-preview", lastMessage?.body || "Noch keine Nachrichten"),
   );
   button.addEventListener("click", () => {
+    state.activeTab = tabForKind(conversation.kind);
+    state.newKind = conversation.kind;
     state.activeId = conversation.id;
     xmppService.setActiveGroup(conversation.kind === "group" ? conversation.peerJid : null);
     state.mobilePanel = "chat";
@@ -668,6 +851,8 @@ async function openConversation(): Promise<void> {
       identity = createConversationIdentity(state.newKind, state.newTarget, state.newSubject || undefined);
       if (!state.conversations.has(identity.id)) state.conversations.set(identity.id, { ...identity, messages: [] });
     }
+    state.activeTab = tabForKind(identity.kind);
+    state.newKind = identity.kind;
     state.activeId = identity.id;
     xmppService.setActiveGroup(identity.kind === "group" ? identity.peerJid : null);
     state.mobilePanel = "chat";
@@ -806,16 +991,16 @@ function upsertMessage(message: IncomingMessage | ChatMessage): void {
   conversation.peerJid = identity.peerJid || conversation.peerJid;
   conversation.recipients = identity.recipients ?? conversation.recipients;
   if (identity.kind === "mail" && chatMessage.subject) conversation.title = chatMessage.subject;
-  if (!state.activeId) {
+  if (activeConversation() === null && identity.kind === tabKinds[state.activeTab]) {
     state.activeId = identity.id;
     xmppService.setActiveGroup(identity.kind === "group" ? identity.peerJid : null);
   }
-  if (state.activeId === identity.id && chatMessage.kind === "group" && chatMessage.seq) {
+  if (activeConversation()?.id === identity.id && chatMessage.kind === "group" && chatMessage.seq) {
     void xmppService.markDisplayed(identity.peerJid, chatMessage.seq).catch((error: unknown) => {
       state.error = errorMessage(error);
     });
   }
-  if (state.activeId === identity.id && chatMessage.kind === "mail" && chatMessage.entryId &&
+  if (activeConversation()?.id === identity.id && chatMessage.kind === "mail" && chatMessage.entryId &&
       !chatMessage.isOwn && !chatMessage.stranger && !chatMessage.gap) {
     void xmppService.markMailRead(identity.peerJid, chatMessage.entryId, chatMessage.side).catch((error: unknown) => {
       state.error = errorMessage(error);
@@ -833,6 +1018,9 @@ xmppService.onStatus((payload) => {
     state.conversations.clear();
     state.spaces = [];
     state.activeId = null;
+    state.activeTab = "chats";
+    state.newKind = "direct";
+    state.settingsOpen = false;
     state.mobilePanel = "list";
     state.composeBody = "";
     state.mailSetup = null;
