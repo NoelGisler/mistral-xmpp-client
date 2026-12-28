@@ -50,6 +50,16 @@ test("Linking bleibt eine direkte Pairing-Abfrage statt eines automatischen Degr
   assert.deepEqual(await service.completeMlsLogin({}), { jid: ownJid, status: "linking" });
 });
 
+test("Identitätskonflikt ergibt identity-choice statt Degraded-Login", async () => {
+  const service = serviceWith();
+  service.initializeMlsDevice = async () => ({ status: "identity-choice" });
+  service.completeDegradedSession = async () => { throw new Error("unexpected degraded login"); };
+  const statuses = [];
+  service.onStatus((payload) => statuses.push(payload.status));
+  assert.deepEqual(await service.completeMlsLogin({}), { jid: ownJid, status: "identity-choice" });
+  assert.deepEqual(statuses, ["identity-choice"]);
+});
+
 test("Eingeschränkter Login bleibt best-effort und blockiert MLS-Versand", async () => {
   const service = serviceWith();
   let published = false;

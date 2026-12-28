@@ -38,9 +38,12 @@ Ein plattformübergreifender XMPP-Client mit **Tauri 2**, **TypeScript**, **Open
 
 ### Geräte verknüpfen oder Identität zurücksetzen
 
-- **Neues Gerät ohne lokale Identität:** Wenn der Server bereits MLS registriert hat, fragt der Login zuerst, ob der Code angezeigt und dieses Gerät gepairt werden soll. Erst nach Bestätigung registriert der Client ein pending Gerät. Auf einem bestehenden Gerät erscheint die Anfrage unter **Geräteverknüpfung**. Nach **Verknüpfung starten** zeigt das neue Gerät einen sechsstelligen Code; dieser wird ausschließlich auf dem Bestandsgerät eingegeben. Erst danach signiert das Bestandsgerät das Zertifikat. Das neue Gerät übernimmt das Zertifikat erst nach ausdrücklicher Bestätigung.
+- **Login ohne automatische Identitätsgenerierung:** Der Login erzeugt niemals automatisch eine neue MLS-Identität, wenn bereits eine existiert (lokal oder auf dem Server). Er versucht stets, sich mit der vorhandenen lokalen Identität anzumelden.
+- **Lokale Identität vorhanden:** Wird sie vom Server anerkannt (Gerät aktiv oder dormant), läuft der Login normal durch. Andernfalls erscheint eine **Identitätsauswahl** mit zwei Optionen: *Lokale Daten löschen und mit der Server-Identität pairen* oder *Server-Identität überschreiben und dieses Gerät registrieren*.
+- **Keine lokale Identität, Server hat eine:** Ebenfalls eine **Identitätsauswahl**: *Mit bestehender Identität pairen* oder *Server-Identität ersetzen* (neue Identität wird dabei über den staged Reset-Flow erstellt).
+- **Keine Identität irgendwo:** Erst dann wird eine neue Identität erstellt und registriert.
+- **Pairing-Ablauf:** Nach **Verknüpfung starten** zeigt das neue Gerät einen sechsstelligen Code; dieser wird ausschließlich auf dem Bestandsgerät eingegeben. Erst danach signiert das Bestandsgerät das Zertifikat. Das neue Gerät übernimmt das Zertifikat erst nach ausdrücklicher Bestätigung.
 - **Nonce- und Code-Schutz:** Commitment, Reveal und Codeprüfung laufen nativ in Rust. Nonces sind nur einmal verwendbar, Bestätigungen laufen nach zehn Minuten ab, und ein falscher Code entfernt die pending Registrierung.
-- **Reset bei Verlust:** Der Bereich **Identität verloren? Reset** steht im Login und im Linking-Screen. Er erfordert ein frisches Passwort und die Eingabe von `RESET`. Die neue Identität wird zunächst nur staged gespeichert und ersetzt die lokale Identität erst nach aktivem `<registered/>` auf `<reset-identity/>`. Ein Abbruch lässt die alte Identität unverändert.
 - **Eingeschränkter Login:** Der Fallback ist immer aktiv und benötigt keinen Login-Haken. MLS-Fehler öffnen die Hauptansicht mit dauerhafter Warnung; MLS-Versand und Read Positions sind deaktiviert, unverschlüsselte Nachrichten werden weiterhin verworfen und unabhängig funktionierende OpenPGP-Mail bleibt nutzbar.
 - QR-Scanning und das optionale Teilen des privaten Identity-Keys über `<identity-secret/>` sind nicht implementiert. Ein nur über numerisches Linking hinzugefügtes Gerät kann daher zunächst keine weiteren Geräte genehmigen.
 
@@ -64,7 +67,7 @@ Der veröffentlichte Mail-Topics-Testvektor aus der Spezifikation wird in den Te
 ### Oberfläche
 
 - Responsive Tabs **Chats**, **Spaces** und **Mail** mit getrennten Unterhaltungslisten und Erstellungsformularen.
-- Das **Einstellungsmenü** bündelt Logs und bietet eine ausdrückliche Pairing-Rollenauswahl **Neues Gerät** / **Bestehendes Gerät**. Beim Login wird bei einer fremden Server-Identität ohne passende lokale Identität direkt das Pairing angeboten. Verwaiste lokale Identitätsreste ohne bisherige Login-Daten werden automatisch gelöscht; vorhandene Conversations, Mail-Daten und andere Nutzdaten verhindern dies. Das Löschen einer vorhandenen lokalen Identität erfordert **RESET** und löscht ausschließlich lokale Daten; dabei wird kein Server-Gerät entfernt.
+- Das **Einstellungsmenü** bündelt Logs und bietet eine ausdrückliche Pairing-Rollenauswahl **Neues Gerät** / **Bestehendes Gerät**. Identitätskonflikte beim Login werden über einen Auswahlbildschirm aufgelöst (pairen oder Server-Identität ersetzen), nicht mehr durch automatisches Löschen lokaler Daten.
 - Spaces zeigen ihre Channels mit Namen, Kategorien und Positionen. Eine einzelne Gruppe muss nicht als komplexe Space-Struktur bedient werden.
 - Mail-Threads werden über die stabile **Topic-JID** geführt, nicht über normalisierte Subjects. Ein geänderter Betreff erzeugt keinen neuen Thread.
 - Mail-Text wird vorerst als Text angezeigt. Rohes HTML wird nicht interpretiert und es werden keine Netzwerkbilder oder anderen Remote-Inhalte geladen.

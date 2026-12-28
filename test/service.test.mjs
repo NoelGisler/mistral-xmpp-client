@@ -133,7 +133,7 @@ test("Aktive und dormante MLS-Geräte werden nicht erneut registriert", async ()
   }
 });
 
-test("Eine Identitätsdifferenz mit lokalen Daten bietet RESET statt automatisches Löschen", async () => {
+test("Identitätsdifferenz mit lokalen Daten bietet Identitätsauswahl statt automatischem Löschen", async () => {
   let deletions = 0;
   nativeMock(async (command) => {
     if (command === "mls_identity") return identity;
@@ -156,28 +156,20 @@ test("Eine Identitätsdifferenz mit lokalen Daten bietet RESET statt automatisch
     },
   };
   try {
-    assert.deepEqual(await service.initializeMlsDevice(xmpp), { status: "linking" });
-    assert.equal(deletions, 1);
-    assert.match(service.deviceLinkState.message, /RESET/);
+    assert.deepEqual(await service.initializeMlsDevice(xmpp), { status: "identity-choice" });
+    assert.equal(deletions, 0);
+    assert.equal(service.identityChoiceState.kind, "local-conflict");
+    assert.equal(service.identityChoiceState.serverIdentityKey, "YW5kZXJl");
+    assert.match(service.identityChoiceState.message, /andere MLS-Identität/);
   } finally {
     delete globalThis.window;
   }
 });
 
-test("Ein verwaister lokaler Identitätsrest wird vor dem Pairing-Angebot gelöscht", async () => {
-  let identityReads = 0;
-  let deletions = 0;
-  nativeMock(async (command, args) => {
-    if (command === "mls_identity") {
-      identityReads += 1;
-      return identityReads === 1 ? identity : null;
-    }
+test("Lokale Identität ohne Server-Registrierung bietet Identitätsauswahl", async () => {
+  nativeMock(async (command) => {
+    if (command === "mls_identity") return identity;
     if (command === "mls_pending_reset") return null;
-    if (command === "mls_delete_orphaned_identity") {
-      deletions += 1;
-      assert.equal(args.serverIdentityKey, "YW5kZXJl");
-      return true;
-    }
     throw new Error(`Unerwarteter Befehl ${command}`);
   });
   const service = new XmppService();
@@ -187,21 +179,19 @@ test("Ein verwaister lokaler Identitätsrest wird vor dem Pairing-Angebot gelös
       request: async () => xml("iq", { type: "result" },
         xml("devices", {
           xmlns: "urn:xmpp:mls:0",
-          "identity-key": "YW5kZXJl",
+          "identity-key": identity.identity_public_key,
         })),
     },
   };
   try {
-    assert.deepEqual(await service.initializeMlsDevice(xmpp), { status: "linking" });
-    assert.equal(deletions, 1);
-    assert.equal(identityReads, 2);
-    assert.equal(service.deviceLinkState.deviceId, "");
+    assert.deepEqual(await service.initializeMlsDevice(xmpp), { status: "identity-choice" });
+    assert.equal(service.identityChoiceState.kind, "local-conflict");
   } finally {
     delete globalThis.window;
   }
 });
 
-test("Eine vorhandene Server-Identität bietet Pairing an, ohne vorher zu registrieren", async () => {
+test("Vorhandene Server-Identität ohne lokale Identität bietet Identitätsauswahl", async () => {
   nativeMock(async (command) => {
     if (command === "mls_identity") return null;
     if (command === "mls_pending_reset") return null;
@@ -225,10 +215,161 @@ test("Eine vorhandene Server-Identität bietet Pairing an, ohne vorher zu regist
     },
   };
   try {
-    assert.deepEqual(await service.initializeMlsDevice(xmpp), { status: "linking" });
-    assert.equal(service.deviceLinkState.deviceId, "");
-    assert.equal(service.deviceLinkState.certificateReady, false);
-    assert.match(service.deviceLinkState.message, /Möchtest du den Code anzeigen/);
+    assert.deepEqual(await service.initializeMlsDevice(xmpp), { status: "identity-choice" });
+    assert.equal(service.identityChoiceState.kind, "no-local");
+    assert.equal(service.identityChoiceState.serverIdentityKey, "YW5kZXJl");
+    assert.match(service.identityChoiceState.message, /bereits eine MLS-Identität/);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test("choosePairWithServer löscht lokale Identität und startet Pairing", async () => {
+  const events = [];
+  nativeMock(async (command) => {
+    if (command === "mls_identity") return identity;
+    if (command === "mls_delete_identity") {
+      events.push("delete-local");
+      return true;
+    }
+    if (command === "mls_pending_link") return null;
+    if (command === "mls_begin_link") {
+      events.push("begin-link");
+      return {
+        account: identity.account,
+        device_id: "b2c3d4e5f60718293a4b5c6d7e8f90a1",
+        signature_public_key: "c2lnbmF0dXJlLW5ldQ==",
+        commitment: "Y29tbWl0bWVudA==",
+        created_at: 1,
+      };
+    }
+    throw new Error(`Unerwarteter Befehl ${command}`);
+  });
+  const service = new XmppService();
+  service.account = identity.account;
+  service.ownJid = "alice@a.example/phone";
+  service.xmpp = {
+    iqCaller: {
+      request: async (iq) => {
+        const child = iq.getChildElements()[0];
+        if (child.getName() === "devices") {
+          return xml("iq", { type: "result" },
+            xml("devices", {
+              xmlns: "urn:xmpp:mls:0",
+              "identity-key": "YW5kZXJl",
+            }));
+        }
+        if (child.getName() === "register") {
+          events.push("link-register");
+          return xml("iq", { type: "result" },
+            xml("registered", { xmlns: "urn:xmpp:mls:0", status: "pending" }));
+        }
+        throw new Error(`Unerwarteter IQ ${child.getName()}`);
+      },
+    },
+  };
+  service.identityChoice = {
+    kind: "local-conflict",
+    serverIdentityKey: "YW5kZXJl",
+    message: "Konflikt",
+  };
+  const statuses = [];
+  service.onStatus((payload) => statuses.push(payload.status));
+  try {
+    await service.choosePairWithServer();
+    assert.deepEqual(events, ["delete-local", "begin-link", "link-register"]);
+    assert.deepEqual(statuses, ["linking"]);
+    assert.equal(service.identityChoiceState, null);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test("chooseReplaceServer registriert vorhandene lokale Identität per Reset", async () => {
+  const events = [];
+  nativeMock(async (command) => {
+    if (command === "mls_identity") return identity;
+    throw new Error(`Unerwarteter Befehl ${command}`);
+  });
+  const service = new XmppService();
+  service.account = identity.account;
+  service.ownJid = "alice@a.example/phone";
+  service.xmpp = {
+    iqCaller: {
+      request: async (iq) => {
+        const child = iq.getChildElements()[0];
+        if (child.getName() === "reset-identity") {
+          events.push("reset-identity");
+          assert.equal(child.attrs["identity-key"], identity.identity_public_key);
+          return xml("iq", { type: "result" },
+            xml("registered", { xmlns: "urn:xmpp:mls:0", status: "active" }));
+        }
+        throw new Error(`Unerwarteter IQ ${child.getName()}`);
+      },
+    },
+  };
+  service.identityChoice = {
+    kind: "local-conflict",
+    serverIdentityKey: "YW5kZXJl",
+    message: "Konflikt",
+  };
+  service.completeConnectedSession = async () => {
+    events.push("connected");
+    return { jid: "alice@a.example/phone", status: "connected" };
+  };
+  try {
+    const result = await service.chooseReplaceServer();
+    assert.deepEqual(events, ["reset-identity", "connected"]);
+    assert.equal(result.status, "connected");
+    assert.equal(service.identityChoiceState, null);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test("chooseReplaceServer ohne lokale Identität nutzt den Reset-Flow", async () => {
+  const events = [];
+  nativeMock(async (command) => {
+    if (command === "mls_identity") return null;
+    if (command === "mls_prepare_reset") {
+      events.push("prepare-reset");
+      return identity;
+    }
+    if (command === "mls_commit_reset") {
+      events.push("commit-reset");
+      return identity;
+    }
+    throw new Error(`Unerwarteter Befehl ${command}`);
+  });
+  const service = new XmppService();
+  service.account = identity.account;
+  service.ownJid = "alice@a.example/phone";
+  service.xmpp = {
+    iqCaller: {
+      request: async (iq) => {
+        const child = iq.getChildElements()[0];
+        if (child.getName() === "reset-identity") {
+          events.push("reset-identity");
+          return xml("iq", { type: "result" },
+            xml("registered", { xmlns: "urn:xmpp:mls:0", status: "active" }));
+        }
+        throw new Error(`Unerwarteter IQ ${child.getName()}`);
+      },
+    },
+  };
+  service.identityChoice = {
+    kind: "no-local",
+    serverIdentityKey: "YW5kZXJl",
+    message: "Konflikt",
+  };
+  service.completeConnectedSession = async () => {
+    events.push("connected");
+    return { jid: "alice@a.example/phone", status: "connected" };
+  };
+  try {
+    const result = await service.chooseReplaceServer();
+    assert.deepEqual(events, ["prepare-reset", "reset-identity", "commit-reset", "connected"]);
+    assert.equal(result.status, "connected");
   } finally {
     delete globalThis.window;
   }
