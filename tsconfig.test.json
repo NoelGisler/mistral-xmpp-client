@@ -1,0 +1,19 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "rootDir": "src",
+    "outDir": ".test-dist",
+    "noEmit": false,
+    "isolatedModules": false,
+    "sourceMap": true
+  },
+  "include": [
+    "src/messages.ts",
+    "src/xmpp-service.ts",
+    "src/protocols/**/*.ts",
+    "src/direct-tls-connection.ts",
+    "src/tauri.ts"
+  ]
+}

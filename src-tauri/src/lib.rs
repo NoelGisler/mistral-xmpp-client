@@ -1,278 +1,406 @@
-mod connection;
-mod storage;
-mod mls;
+use std::{
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
-use connection::{ConnectionManager, ConnectOptions};
-use storage::{TokenStore, SessionToken};
-use mls::MlsState;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use tauri::Manager;
+use xmpp_core::{
+    CommitData, DeviceIdentity, DirectTlsManager, DirectTlsReadResult, GroupData, IdentityStore,
+    KeyPackageData, MlsEngine, ProcessedData,
+};
 
 struct AppState {
-    connections: Arc<ConnectionManager>,
-    tokens: Arc<TokenStore>,
-    mls: Arc<MlsState>,
-}
-
-use std::sync::Arc;
-
-#[tauri::command]
-async fn xmpp_connect(
-    state: tauri::State<'_, AppState>,
-    opts: ConnectOptions,
-) -> Result<String, String> {
-    state.connections.connect(opts).await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn xmpp_send(
-    state: tauri::State<'_, AppState>,
-    connection_id: String,
-    data: String,
-) -> Result<(), String> {
-    state.connections.send(&connection_id, &data).await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn xmpp_disconnect(
-    state: tauri::State<'_, AppState>,
-    connection_id: String,
-) -> Result<(), String> {
-    state.connections.disconnect(&connection_id).await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn token_get(
-    state: tauri::State<'_, AppState>,
-    key: String,
-) -> Result<Option<SessionToken>, String> {
-    Ok(state.tokens.get(&key).await)
-}
-
-#[tauri::command]
-async fn token_set(
-    state: tauri::State<'_, AppState>,
-    key: String,
-    token: SessionToken,
-) -> Result<(), String> {
-    state.tokens.set(&key, token).await;
-    Ok(())
-}
-
-#[tauri::command]
-async fn token_update(
-    state: tauri::State<'_, AppState>,
-    key: String,
-    patch: serde_json::Value,
-) -> Result<(), String> {
-    state.tokens.update(&key, |t| {
-        if let Ok(p) = serde_json::from_value::<SessionToken>(patch) {
-            if p.sm_id.is_some() { t.sm_id = p.sm_id; }
-            if p.sm_last_handled.is_some() { t.sm_last_handled = p.sm_last_handled; }
-            if p.sm_last_sent.is_some() { t.sm_last_sent = p.sm_last_sent; }
-            if p.auth_token.is_some() { t.auth_token = p.auth_token; }
-            if p.bound_resource.is_some() { t.bound_resource = p.bound_resource; }
-            if p.bare_jid.is_some() { t.bare_jid = p.bare_jid; }
-            if p.mls_identity_seed.is_some() { t.mls_identity_seed = p.mls_identity_seed; }
-            if p.mls_device_id.is_some() { t.mls_device_id = p.mls_device_id; }
-            if p.mls_signature_seed.is_some() { t.mls_signature_seed = p.mls_signature_seed; }
-            for (k, v) in p.extensions {
-                t.extensions.insert(k, v);
-            }
-        }
-    }).await;
-    Ok(())
-}
-
-#[tauri::command]
-async fn token_delete(
-    state: tauri::State<'_, AppState>,
-    key: String,
-) -> Result<(), String> {
-    state.tokens.delete(&key).await;
-    Ok(())
-}
-
-// ─── MLS Commands ────────────────────────────────────────────────
-
-#[tauri::command]
-async fn mls_init_identity(
-    state: tauri::State<'_, AppState>,
-    bare_jid: String,
-) -> Result<String, String> {
-    state.mls.init_identity(&bare_jid).await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn mls_get_signature_public_key(
-    state: tauri::State<'_, AppState>,
-) -> Result<String, String> {
-    state.mls.get_signature_public_key().await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn mls_generate_key_package(
-    state: tauri::State<'_, AppState>,
-    last_resort: bool,
-) -> Result<mls::KeyPackageResult, String> {
-    state.mls.generate_key_package(last_resort).await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn mls_create_group(
-    state: tauri::State<'_, AppState>,
-    conversation_jid: String,
-) -> Result<mls::CreateGroupResult, String> {
-    state.mls.create_group(&conversation_jid).await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn mls_process_welcome(
-    state: tauri::State<'_, AppState>,
-    conversation_jid: String,
-    welcome_b64: String,
-    ratchet_tree_b64: Option<String>,
-) -> Result<(), String> {
-    state.mls.process_welcome(&conversation_jid, &welcome_b64, ratchet_tree_b64.as_deref())
-        .await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn mls_commit_to_pending_proposals(
-    state: tauri::State<'_, AppState>,
-    conversation_jid: String,
-) -> Result<mls::CommitResult, String> {
-    state.mls.commit_to_pending_proposals(&conversation_jid).await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn mls_process_message(
-    state: tauri::State<'_, AppState>,
-    conversation_jid: String,
-    message_b64: String,
-) -> Result<mls::ProcessMessageResult, String> {
-    state.mls.process_message(&conversation_jid, &message_b64).await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn mls_join_by_external_commit(
-    state: tauri::State<'_, AppState>,
-    conversation_jid: String,
-    group_info_b64: String,
-    tree_b64: Option<String>,
-) -> Result<mls::CommitResult, String> {
-    state.mls.join_by_external_commit(&conversation_jid, &group_info_b64, tree_b64.as_deref())
-        .await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn mls_encrypt_message(
-    state: tauri::State<'_, AppState>,
-    conversation_jid: String,
-    plaintext_b64: String,
-    aad_b64: String,
-) -> Result<mls::EncryptResult, String> {
-    state.mls.encrypt_message(&conversation_jid, &plaintext_b64, &aad_b64)
-        .await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn mls_decrypt_message(
-    state: tauri::State<'_, AppState>,
-    conversation_jid: String,
-    ciphertext_b64: String,
-    aad_b64: String,
-) -> Result<mls::DecryptResult, String> {
-    state.mls.decrypt_message(&conversation_jid, &ciphertext_b64, &aad_b64)
-        .await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn mls_export_ratchet_tree(
-    state: tauri::State<'_, AppState>,
-    conversation_jid: String,
-) -> Result<String, String> {
-    state.mls.export_ratchet_tree(&conversation_jid).await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn mls_get_epoch(
-    state: tauri::State<'_, AppState>,
-    conversation_jid: String,
-) -> Result<u64, String> {
-    state.mls.get_epoch(&conversation_jid).await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn mls_get_members(
-    state: tauri::State<'_, AppState>,
-    conversation_jid: String,
-) -> Result<Vec<mls::MlsMemberInfo>, String> {
-    state.mls.get_members(&conversation_jid).await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn mls_has_group(
-    state: tauri::State<'_, AppState>,
-    conversation_jid: String,
-) -> Result<bool, String> {
-    Ok(state.mls.has_group(&conversation_jid).await)
-}
-
-#[tauri::command]
-async fn mls_remove_group(
-    state: tauri::State<'_, AppState>,
-    conversation_jid: String,
-) -> Result<(), String> {
-    state.mls.remove_group(&conversation_jid).await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn mls_get_pending_proposal_count(
-    state: tauri::State<'_, AppState>,
-    conversation_jid: String,
-) -> Result<usize, String> {
-    state.mls.get_pending_proposal_count(&conversation_jid).await.map_err(|e| e.to_string())
+    mls: Mutex<MlsEngine>,
+    transport: DirectTlsManager,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
-            let conn_mgr = Arc::new(ConnectionManager::new(app.handle().clone()));
-            let token_store = Arc::new(TokenStore::new());
-            let mls_state = Arc::new(MlsState::new());
+            let directory = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&directory)?;
+            let identities = IdentityStore::open(&directory.join("xmpp-mls.sqlite3"))?;
             app.manage(AppState {
-                connections: conn_mgr,
-                tokens: token_store,
-                mls: mls_state,
+                mls: Mutex::new(MlsEngine::new(identities)?),
+                transport: DirectTlsManager::new(),
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            xmpp_connect,
-            xmpp_send,
-            xmpp_disconnect,
-            token_get,
-            token_set,
-            token_update,
-            token_delete,
-            mls_init_identity,
-            mls_get_signature_public_key,
+            direct_tls_connect,
+            direct_tls_write,
+            direct_tls_read,
+            direct_tls_close,
+            mls_identity,
+            mls_initialize,
             mls_generate_key_package,
             mls_create_group,
-            mls_process_welcome,
-            mls_commit_to_pending_proposals,
+            mls_join_welcome,
+            mls_external_commit,
+            mls_commit_pending,
+            mls_commit_with_adds,
+            mls_abort_pending_commit,
+            mls_confirm_commit,
+            mls_pending_tree,
+            mls_has_pending_proposals,
+            mls_process_application,
             mls_process_message,
-            mls_join_by_external_commit,
-            mls_encrypt_message,
-            mls_decrypt_message,
-            mls_export_ratchet_tree,
-            mls_get_epoch,
-            mls_get_members,
-            mls_has_group,
-            mls_remove_group,
-            mls_get_pending_proposal_count,
+            mls_encrypt_application,
+            mls_group_state,
+            mail_key_load,
+            mail_key_save,
+            recovery_code_load,
+            recovery_code_save,
+            mail_cursor_load,
+            mail_cursor_save,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[tauri::command]
+async fn direct_tls_connect(
+    state: tauri::State<'_, AppState>,
+    host: String,
+    port: u16,
+    server_name: String,
+    ca_certificate_pem: Option<String>,
+) -> Result<u64, String> {
+    state
+        .transport
+        .connect(&host, port, &server_name, ca_certificate_pem.as_deref())
+        .await
+        .map_err(error_string)
+}
+
+#[tauri::command]
+async fn direct_tls_write(
+    state: tauri::State<'_, AppState>,
+    id: u64,
+    data: String,
+) -> Result<(), String> {
+    state
+        .transport
+        .write(id, data.as_bytes())
+        .await
+        .map_err(error_string)
+}
+
+#[tauri::command]
+async fn direct_tls_read(
+    state: tauri::State<'_, AppState>,
+    id: u64,
+    max_bytes: Option<usize>,
+) -> Result<DirectTlsReadResult, String> {
+    state
+        .transport
+        .read(id, max_bytes.unwrap_or(65_536))
+        .await
+        .map_err(error_string)
+}
+
+#[tauri::command]
+async fn direct_tls_close(state: tauri::State<'_, AppState>, id: u64) -> Result<(), String> {
+    state.transport.close(id).await.map_err(error_string)
+}
+
+#[tauri::command]
+fn mls_identity(
+    state: tauri::State<'_, AppState>,
+    account: String,
+) -> Result<Option<DeviceIdentity>, String> {
+    with_mls(&state, |mls| mls.identities().load(&account))
+}
+
+#[tauri::command]
+fn mls_initialize(
+    state: tauri::State<'_, AppState>,
+    account: String,
+) -> Result<DeviceIdentity, String> {
+    with_mls(&state, |mls| {
+        if let Some(identity) = mls.identities().load(&account)? {
+            return Ok(identity);
+        }
+        mls.create_identity(&account, now_seconds())
+    })
+}
+
+#[tauri::command]
+fn mls_generate_key_package(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    last_resort: Option<bool>,
+) -> Result<KeyPackageData, String> {
+    with_mls(&state, |mls| {
+        mls.generate_key_package(&account, last_resort.unwrap_or(false))
+    })
+}
+
+#[tauri::command]
+fn mls_create_group(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    conversation_jid: String,
+    group_id: String,
+    extensions: String,
+    direct_peer: Option<String>,
+) -> Result<GroupData, String> {
+    let group_id = decode_base64(&group_id)?;
+    let extensions = decode_base64(&extensions)?;
+    with_mls(&state, |mls| {
+        mls.create_group(
+            &account,
+            &conversation_jid,
+            &group_id,
+            &extensions,
+            direct_peer.as_deref(),
+        )
+    })
+}
+
+#[tauri::command]
+fn mls_join_welcome(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    conversation_jid: String,
+    welcome: String,
+    tree: Option<String>,
+    direct_peer: Option<String>,
+) -> Result<GroupData, String> {
+    with_mls(&state, |mls| {
+        mls.join_welcome(
+            &account,
+            &conversation_jid,
+            &welcome,
+            tree.as_deref(),
+            direct_peer.as_deref(),
+        )
+    })
+}
+
+#[tauri::command]
+fn mls_external_commit(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    conversation_jid: String,
+    group_info: String,
+    tree: Option<String>,
+    direct_peer: Option<String>,
+) -> Result<(GroupData, CommitData), String> {
+    with_mls(&state, |mls| {
+        mls.external_commit(
+            &account,
+            &conversation_jid,
+            &group_info,
+            tree.as_deref(),
+            direct_peer.as_deref(),
+        )
+    })
+}
+
+#[tauri::command]
+fn mls_commit_pending(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    conversation_jid: String,
+) -> Result<CommitData, String> {
+    with_mls(&state, |mls| {
+        mls.commit_pending(&account, &conversation_jid)
+    })
+}
+
+#[tauri::command]
+fn mls_commit_with_adds(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    conversation_jid: String,
+    key_packages: Vec<String>,
+) -> Result<CommitData, String> {
+    with_mls(&state, |mls| {
+        mls.commit_with_adds(&account, &conversation_jid, &key_packages)
+    })
+}
+
+#[tauri::command]
+fn mls_abort_pending_commit(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    conversation_jid: String,
+) -> Result<(), String> {
+    with_mls(&state, |mls| {
+        mls.abort_pending_commit(&account, &conversation_jid)
+    })
+}
+
+#[tauri::command]
+fn mls_confirm_commit(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    conversation_jid: String,
+    expected_epoch: u64,
+) -> Result<GroupData, String> {
+    with_mls(&state, |mls| {
+        mls.confirm_commit(&account, &conversation_jid, expected_epoch)
+    })
+}
+
+#[tauri::command]
+fn mls_pending_tree(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    conversation_jid: String,
+) -> Result<Option<String>, String> {
+    with_mls(&state, |mls| mls.pending_tree(&account, &conversation_jid))
+}
+
+#[tauri::command]
+fn mls_has_pending_proposals(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    conversation_jid: String,
+) -> Result<bool, String> {
+    with_mls(&state, |mls| {
+        mls.has_pending_proposals(&account, &conversation_jid)
+    })
+}
+
+#[tauri::command]
+fn mls_process_application(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    conversation_jid: String,
+    encoded: String,
+    stanza_id: String,
+) -> Result<ProcessedData, String> {
+    with_mls(&state, |mls| {
+        mls.process_application(&account, &conversation_jid, &encoded, &stanza_id)
+    })
+}
+
+#[tauri::command]
+fn mls_process_message(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    conversation_jid: String,
+    encoded: String,
+    stanza_id: String,
+    sender_device: String,
+) -> Result<ProcessedData, String> {
+    with_mls(&state, |mls| {
+        mls.process_message(
+            &account,
+            &conversation_jid,
+            &encoded,
+            &stanza_id,
+            &sender_device,
+        )
+    })
+}
+
+#[tauri::command]
+fn mls_encrypt_application(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    conversation_jid: String,
+    envelope_xml: String,
+    stanza_id: String,
+) -> Result<String, String> {
+    with_mls(&state, |mls| {
+        mls.encrypt_application(&account, &conversation_jid, &envelope_xml, &stanza_id)
+    })
+}
+
+#[tauri::command]
+fn mls_group_state(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    conversation_jid: String,
+) -> Result<GroupData, String> {
+    with_mls(&state, |mls| mls.group_state(&conversation_jid, &account))
+}
+
+#[tauri::command]
+fn mail_key_load(
+    state: tauri::State<'_, AppState>,
+    account: String,
+) -> Result<Option<String>, String> {
+    with_mls(&state, |mls| mls.identities().load_mail_key(&account))
+}
+
+#[tauri::command]
+fn mail_key_save(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    private_key: String,
+) -> Result<(), String> {
+    with_mls(&state, |mls| {
+        mls.identities().save_mail_key(&account, &private_key)
+    })
+}
+
+#[tauri::command]
+fn recovery_code_load(
+    state: tauri::State<'_, AppState>,
+    account: String,
+) -> Result<Option<String>, String> {
+    with_mls(&state, |mls| mls.identities().load_recovery_code(&account))
+}
+
+#[tauri::command]
+fn recovery_code_save(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    recovery_code: String,
+) -> Result<(), String> {
+    with_mls(&state, |mls| {
+        mls.identities()
+            .save_recovery_code(&account, &recovery_code)
+    })
+}
+
+#[tauri::command]
+fn mail_cursor_load(
+    state: tauri::State<'_, AppState>,
+    account: String,
+) -> Result<Option<String>, String> {
+    with_mls(&state, |mls| mls.identities().load_mailbox_cursor(&account))
+}
+
+#[tauri::command]
+fn mail_cursor_save(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    cursor: String,
+) -> Result<(), String> {
+    with_mls(&state, |mls| {
+        mls.identities().save_mailbox_cursor(&account, &cursor)
+    })
+}
+
+fn with_mls<T>(
+    state: &tauri::State<'_, AppState>,
+    operation: impl FnOnce(&mut MlsEngine) -> anyhow::Result<T>,
+) -> Result<T, String> {
+    let mut mls = state
+        .mls
+        .lock()
+        .map_err(|_| "MLS state lock poisoned".to_owned())?;
+    operation(&mut mls).map_err(error_string)
+}
+
+fn decode_base64(value: &str) -> Result<Vec<u8>, String> {
+    BASE64.decode(value).map_err(error_string)
+}
+
+fn now_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn error_string(error: impl std::fmt::Display) -> String {
+    error.to_string()
 }

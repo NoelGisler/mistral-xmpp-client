@@ -1,0 +1,30 @@
+[package]
+name = "xmpp-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94"
+
+[dependencies]
+anyhow = "1"
+rustls = "0.23"
+rustls-pemfile = "2"
+tokio = { version = "1", features = ["io-util", "net", "sync", "time"] }
+tokio-rustls = "0.26"
+webpki-roots = "1"
+base64 = "0.22"
+hex = "0.4"
+openmls = { version = "0.10.0", features = ["sqlite-provider"] }
+openmls_basic_credential = "0.7.0"
+openmls_rust_crypto = "0.7.0"
+openmls_sqlite_storage = "0.4.0"
+openmls_traits = "0.7.0"
+rusqlite = { version = "0.41", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tls_codec = { version = "0.5", features = ["derive", "serde", "mls"] }
+zeroize = "1"
+
+[dev-dependencies]
+tempfile = "3"
