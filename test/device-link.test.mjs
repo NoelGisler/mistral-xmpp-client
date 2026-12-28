@@ -270,7 +270,7 @@ test("Bestandsgerät übernimmt pending Anfragen aus der Login-Geräteliste", as
   }
 });
 
-test("Neues Gerät startet ohne Identität und verlangt RESET zum Ersetzen", async () => {
+test("Neues Gerät startet ohne Identität und verlangt RESET zum lokalen Löschen", async () => {
   let identityAvailable = false;
   nativeMock(async (command) => {
     if (command === "mls_identity") return identityAvailable ? identity : null;
@@ -290,7 +290,7 @@ test("Neues Gerät startet ohne Identität und verlangt RESET zum Ersetzen", asy
   }
 });
 
-test("Bestätigtes Ersetzen entfernt erst das Server-Gerät und dann die lokale Identität", async () => {
+test("Lokales Löschen mit RESET entfernt kein Server-Gerät", async () => {
   const events = [];
   nativeMock(async (command) => {
     if (command === "mls_identity") return identity;
@@ -302,25 +302,20 @@ test("Bestätigtes Ersetzen entfernt erst das Server-Gerät und dann die lokale 
   });
   const xmpp = {
     iqCaller: {
-      request: async (iq) => {
-        const child = iq.getChildElements()[0];
-        events.push(`iq:${child.getName()}`);
-        assert.equal(child.attrs.device, identity.device_id);
-        return result();
-      },
+      request: async () => { throw new Error("Unerwarteter Server-Eingriff"); },
     },
   };
   const service = serviceWith(xmpp);
   service.retryDeviceLink = async () => { events.push("retry"); };
   try {
     await service.requestNewDevicePairing("RESET");
-    assert.deepEqual(events, ["iq:remove-device", "delete-local", "retry"]);
+    assert.deepEqual(events, ["delete-local", "retry"]);
   } finally {
     delete globalThis.window;
   }
 });
 
-test("Nach dem bestätigten Ersetzen erklärt ein fehlgeschlagener Retry die erneute Anmeldung", async () => {
+test("Nach dem lokalen Löschen erklärt ein fehlgeschlagener Retry die erneute Anmeldung", async () => {
   const events = [];
   nativeMock(async (command) => {
     if (command === "mls_identity") return identity;
@@ -332,10 +327,7 @@ test("Nach dem bestätigten Ersetzen erklärt ein fehlgeschlagener Retry die ern
   });
   const xmpp = {
     iqCaller: {
-      request: async () => {
-        events.push("iq:remove-device");
-        return result();
-      },
+      request: async () => { throw new Error("Unerwarteter Server-Eingriff"); },
     },
   };
   const service = serviceWith(xmpp);
@@ -346,35 +338,38 @@ test("Nach dem bestätigten Ersetzen erklärt ein fehlgeschlagener Retry die ern
   try {
     await assert.rejects(
       service.requestNewDevicePairing("RESET"),
-      /erneut an[\s\S]*anderes bestehendes Gerät/,
+      /kein Server-Gerät gelöscht[\s\S]*erneut an[\s\S]*anderes bestehendes Gerät/,
     );
-    assert.deepEqual(events, ["iq:remove-device", "delete-local", "retry"]);
+    assert.deepEqual(events, ["delete-local", "retry"]);
   } finally {
     delete globalThis.window;
   }
 });
 
-test("Fehlt die Server-Löschung, bleibt die lokale Identität erhalten", async () => {
-  let deleted = false;
+test("Fehlt das lokale Löschen, bleibt der Pairing-Retry aus", async () => {
+  let serverRequests = 0;
   nativeMock(async (command) => {
     if (command === "mls_identity") return identity;
-    if (command === "mls_delete_identity") {
-      deleted = true;
-      return true;
-    }
+    if (command === "mls_delete_identity") return false;
     throw new Error(`Unerwarteter Befehl ${command}`);
   });
   const xmpp = {
     iqCaller: {
-      request: async () => { throw new Error("forbidden"); },
+      request: async () => {
+        serverRequests += 1;
+        throw new Error("Unerwarteter Server-Eingriff");
+      },
     },
   };
   const service = serviceWith(xmpp);
   let retries = 0;
   service.retryDeviceLink = async () => { retries += 1; };
   try {
-    await assert.rejects(service.requestNewDevicePairing("RESET"), /forbidden/);
-    assert.equal(deleted, false);
+    await assert.rejects(
+      service.requestNewDevicePairing("RESET"),
+      /lokale MLS-Identität konnte nicht gelöscht/,
+    );
+    assert.equal(serverRequests, 0);
     assert.equal(retries, 0);
   } finally {
     delete globalThis.window;

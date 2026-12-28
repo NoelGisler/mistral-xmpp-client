@@ -1108,7 +1108,7 @@ export class XmppService {
       code: null,
       certificateReady: false,
       message: requiresReset
-        ? "Auf dem Server ist eine andere MLS-Identität registriert. Gib in den Einstellungen RESET ein, um das alte Gerät zu entfernen und den Pairing-Code anzuzeigen."
+        ? "Auf dem Server ist eine andere MLS-Identität registriert. Gib in den Einstellungen RESET ein, um ausschließlich die lokale Identität zu löschen und den Pairing-Code anzuzeigen. Server-Geräte werden dabei nicht gelöscht."
         : "Auf dem Server ist bereits MLS registriert. Möchtest du den Code anzeigen und dieses Gerät damit pairen?",
     };
     this.emitDeviceLink();
@@ -1177,18 +1177,17 @@ export class XmppService {
     if (identity) {
       if (resetConfirmation !== "RESET") {
         throw new Error(
-          "Auf diesem Gerät existiert eine MLS-Identität. Gib RESET ein, um das alte Server-Gerät zu entfernen und die lokale Identität zu löschen.",
+          "Auf diesem Gerät existiert eine MLS-Identität. Gib RESET ein, um ausschließlich die lokale Identität zu löschen. Server-Geräte werden dabei nicht gelöscht.",
         );
       }
-      const xmpp = this.requireConnection();
-      await this.iqRequest(xmpp, "set", buildRemoveDevice(identity.device_id));
+      this.requireConnection();
       const deleted = await native.mlsDeleteIdentity(this.account);
       if (!deleted) throw new Error("Die lokale MLS-Identität konnte nicht gelöscht werden.");
       this.clearLinkState();
       await this.retryDeviceLink().catch((error: unknown) => {
-        logError("Pairing nach dem Entfernen der Identität fortsetzen fehlgeschlagen", error);
+        logError("Pairing nach dem lokalen Löschen der Identität fortsetzen fehlgeschlagen", error);
         throw new Error(
-          "Das alte Server-Gerät wurde entfernt und die lokale Identität gelöscht. Melde dich erneut an, um fortzufahren. Für das Pairing wird ein anderes bestehendes Gerät benötigt; falls keines mehr existiert, verwende „Identität verloren? Reset“.",
+          "Die lokale Identität wurde gelöscht; es wurde kein Server-Gerät gelöscht. Melde dich erneut an, um fortzufahren. Für das Pairing wird ein anderes bestehendes Gerät benötigt.",
         );
       });
       return;

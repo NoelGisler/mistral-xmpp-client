@@ -585,13 +585,13 @@ function renderNewDeviceSettings(container: HTMLElement): void {
     state.pairingResetConfirmation = resetInput.value;
   });
   resetLabel.append(
-    element("span", "", "Vorhandene Identität ersetzen? Zum Löschen RESET eingeben"),
+    element("span", "", "Vorhandene lokale Identität löschen? Zum Bestätigen RESET eingeben"),
     resetInput,
   );
   section.append(
     element("h3", "settings-section-title", "MLS-Pairing: neues Gerät"),
     element("p", "settings-hint", "Dieses Gerät registriert sich ohne Zertifikat. Nachdem ein bestehendes Gerät bestätigt hat, erscheint hier der sechsstellige Code. Gib ihn auf dem bestehenden Gerät ein."),
-    element("p", "settings-hint", "Mit RESET wird zuerst das alte Server-Gerät entfernt und danach die lokale Identität gelöscht. Für das Pairing wird ein anderes bestehendes Gerät benötigt; falls keines mehr existiert, verwende stattdessen „Identität verloren? Reset“."),
+    element("p", "settings-hint", "Mit RESET wird ausschließlich die lokale Identität gelöscht; dabei wird kein Server-Gerät entfernt. Für das Pairing wird anschließend ein anderes bestehendes Gerät benötigt."),
     resetLabel,
     element("p", "settings-status", link?.message ?? "Pairing wird vorbereitet…"),
   );

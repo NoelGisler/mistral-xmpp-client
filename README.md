@@ -63,7 +63,7 @@ Der veröffentlichte Mail-Topics-Testvektor wird in den Tests vollständig gepr�
 ### Oberfläche
 
 - Responsive Tabs **Chats**, **Spaces** und **Mail** mit getrennten Unterhaltungslisten und Erstellungsformularen.
-- Das **Einstellungsmenü** bündelt Logs und bietet eine ausdrückliche Pairing-Rollenauswahl **Neues Gerät** / **Bestehendes Gerät**. Beim Login wird bei einer fremden Server-Identität ohne passende lokale Identität direkt das Pairing angeboten. Verwaiste lokale Identitätsreste ohne bisherige Login-Daten werden automatisch gelöscht; vorhandene Conversations, Mail-Daten und andere Nutzdaten verhindern dies. Ein vorhandener Identitätswechsel erfordert **RESET** und entfernt zuerst das alte Server-Gerät, erst danach die lokale Identität.
+- Das **Einstellungsmenü** bündelt Logs und bietet eine ausdrückliche Pairing-Rollenauswahl **Neues Gerät** / **Bestehendes Gerät**. Beim Login wird bei einer fremden Server-Identität ohne passende lokale Identität direkt das Pairing angeboten. Verwaiste lokale Identitätsreste ohne bisherige Login-Daten werden automatisch gelöscht; vorhandene Conversations, Mail-Daten und andere Nutzdaten verhindern dies. Das Löschen einer vorhandenen lokalen Identität erfordert **RESET** und löscht ausschließlich lokale Daten; dabei wird kein Server-Gerät entfernt.
 - Spaces zeigen ihre Channels mit Namen, Kategorien und Positionen. Eine einzelne Gruppe muss nicht als komplexe Space-Struktur bedient werden.
 - Mail-Threads werden über die stabile **Topic-JID** geführt, nicht über normalisierte Subjects. Ein geänderter Betreff erzeugt keinen neuen Thread.
 - Mail-Text wird vorerst als Text angezeigt. Rohes HTML wird nicht interpretiert und es werden keine Netzwerkbilder oder anderen Remote-Inhalte geladen.
