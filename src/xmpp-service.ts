@@ -1157,6 +1157,16 @@ export class XmppService {
     await this.handleDeviceListNotification(response);
   }
 
+  async requestNewDevicePairing(): Promise<void> {
+    const identity = await native.mlsIdentity(this.account);
+    if (identity) {
+      throw new Error(
+        "Auf diesem Gerät existiert bereits eine MLS-Identität. Die Rolle „Neues Gerät“ benötigt ein frisches Profil; die vorhandene Identität wird nicht überschrieben.",
+      );
+    }
+    await this.retryDeviceLink();
+  }
+
   async retryDeviceLink(): Promise<void> {
     const xmpp = this.requireConnection();
     const response = await this.iqRequest(xmpp, "get", buildDevicesRequest());

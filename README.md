@@ -63,7 +63,7 @@ Der veröffentlichte Mail-Topics-Testvektor wird in den Tests vollständig gepr�
 ### Oberfläche
 
 - Responsive Tabs **Chats**, **Spaces** und **Mail** mit getrennten Unterhaltungslisten und Erstellungsformularen.
-- Das **Einstellungsmenü** bündelt Logs und MLS-Pairing für beide Rollen: Als neues Gerät Code anfordern/anzeigen und Zertifikat übernehmen; als bestehendes Gerät Anfragen aktualisieren, Verknüpfungen starten und den Code eingeben.
+- Das **Einstellungsmenü** bündelt Logs und bietet eine ausdrückliche Pairing-Rollenauswahl **Neues Gerät** / **Bestehendes Gerät**: Als neues Gerät Code anfordern/anzeigen und Zertifikat übernehmen; als bestehendes Gerät Anfragen aktualisieren, Verknüpfungen starten und den Code eingeben. Die Neue-Gerät-Rolle erfordert ein frisches Profil und überschreibt keine vorhandene Identität.
 - Spaces zeigen ihre Channels mit Namen, Kategorien und Positionen. Eine einzelne Gruppe muss nicht als komplexe Space-Struktur bedient werden.
 - Mail-Threads werden über die stabile **Topic-JID** geführt, nicht über normalisierte Subjects. Ein geänderter Betreff erzeugt keinen neuen Thread.
 - Mail-Text wird vorerst als Text angezeigt. Rohes HTML wird nicht interpretiert und es werden keine Netzwerkbilder oder anderen Remote-Inhalte geladen.
@@ -105,7 +105,7 @@ npm run tauri dev
 
 Aktueller Stand:
 
-- `npm test`: **73 Tests bestanden**, einschließlich Transportauswahl über den echten xmpp.js-Connect-Pfad, SRV-Autodetect, MLS-Geräteregistrierung, Device-Linking, Reset-Abläufen, OpenPGP-Roundtrips, veröffentlichter Mail-Vektoren, Receipt-Regeln, Space-Routing, Replay-Ablehnung und Logging-Schutzregeln.
+- `npm test`: **74 Tests bestanden**, einschließlich Transportauswahl über den echten xmpp.js-Connect-Pfad, SRV-Autodetect, MLS-Geräteregistrierung, Device-Linking, Reset-Abläufen, OpenPGP-Roundtrips, veröffentlichter Mail-Vektoren, Receipt-Regeln, Space-Routing, Replay-Ablehnung und Logging-Schutzregeln.
 - Rust-Core: **18 Tests bestanden** mit echten OpenMLS-Operationen, Zwei-Geräte-Linking, transaktionalem Reset, Mail-State-Persistenz und SRV-Auswahl-/Fallback-Tests.
 - Logging-Modul: **2 Tests bestanden** für bereinigte Einträge und appendierendes Dateilogging.
 - `npm run build`: TypeScript und Vite-Produktionsbuild bestanden.

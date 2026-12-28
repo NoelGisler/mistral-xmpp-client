@@ -270,6 +270,26 @@ test("Bestandsgerät übernimmt pending Anfragen aus der Login-Geräteliste", as
   }
 });
 
+test("Settings-Pairing als neues Gerät erfordert eine frische Identität", async () => {
+  let identityAvailable = false;
+  nativeMock(async (command) => {
+    if (command === "mls_identity") return identityAvailable ? identity : null;
+    throw new Error(`Unerwarteter Befehl ${command}`);
+  });
+  const service = serviceWith({});
+  let retries = 0;
+  service.retryDeviceLink = async () => { retries += 1; };
+  try {
+    await service.requestNewDevicePairing();
+    assert.equal(retries, 1);
+    identityAvailable = true;
+    await assert.rejects(service.requestNewDevicePairing(), /frisches Profil/);
+    assert.equal(retries, 1);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
 test("Settings aktualisiert Pairing-Anfragen über die Geräteliste", async () => {
   nativeMock(async (command) => {
     if (command === "mls_identity") return identity;
