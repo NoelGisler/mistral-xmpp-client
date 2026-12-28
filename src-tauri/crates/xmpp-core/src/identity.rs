@@ -33,6 +33,15 @@ pub struct DeviceIdentity {
     pub certificate: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingLinkData {
+    pub account: String,
+    pub device_id: String,
+    pub signature_public_key: String,
+    pub commitment: String,
+    pub created_at: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct LinkCommitment {
     pub linked_device: LinkedDevice,
@@ -50,7 +59,7 @@ impl LinkNumber {
 }
 
 pub struct IdentityStore {
-    provider: MlsProvider,
+    pub(crate) provider: MlsProvider,
 }
 
 impl IdentityStore {
@@ -89,6 +98,35 @@ impl IdentityStore {
                 private_key TEXT,
                 recovery_code TEXT,
                 mailbox_cursor TEXT
+            );
+            CREATE TABLE IF NOT EXISTS xmpp_pending_link (
+                account TEXT PRIMARY KEY,
+                device_id BLOB NOT NULL,
+                signature_public BLOB NOT NULL,
+                linked_device BLOB NOT NULL,
+                nonce BLOB NOT NULL,
+                commitment BLOB NOT NULL,
+                created_at INTEGER NOT NULL,
+                revealed INTEGER NOT NULL DEFAULT 0,
+                completed INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS xmpp_link_approvals (
+                account TEXT NOT NULL,
+                device_id BLOB NOT NULL,
+                linked_device BLOB NOT NULL,
+                commitment BLOB NOT NULL,
+                existing_nonce BLOB NOT NULL,
+                created_at INTEGER NOT NULL,
+                completed INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (account, device_id)
+            );
+            CREATE TABLE IF NOT EXISTS xmpp_identity_reset (
+                account TEXT PRIMARY KEY,
+                device_id BLOB NOT NULL,
+                identity_public BLOB NOT NULL,
+                signature_public BLOB NOT NULL,
+                certificate BLOB NOT NULL,
+                created_at INTEGER NOT NULL
             );",
         )?;
         Ok(Self { provider })
@@ -129,6 +167,35 @@ impl IdentityStore {
                 private_key TEXT,
                 recovery_code TEXT,
                 mailbox_cursor TEXT
+            );
+            CREATE TABLE IF NOT EXISTS xmpp_pending_link (
+                account TEXT PRIMARY KEY,
+                device_id BLOB NOT NULL,
+                signature_public BLOB NOT NULL,
+                linked_device BLOB NOT NULL,
+                nonce BLOB NOT NULL,
+                commitment BLOB NOT NULL,
+                created_at INTEGER NOT NULL,
+                revealed INTEGER NOT NULL DEFAULT 0,
+                completed INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS xmpp_link_approvals (
+                account TEXT NOT NULL,
+                device_id BLOB NOT NULL,
+                linked_device BLOB NOT NULL,
+                commitment BLOB NOT NULL,
+                existing_nonce BLOB NOT NULL,
+                created_at INTEGER NOT NULL,
+                completed INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (account, device_id)
+            );
+            CREATE TABLE IF NOT EXISTS xmpp_identity_reset (
+                account TEXT PRIMARY KEY,
+                device_id BLOB NOT NULL,
+                identity_public BLOB NOT NULL,
+                signature_public BLOB NOT NULL,
+                certificate BLOB NOT NULL,
+                created_at INTEGER NOT NULL
             );",
         )?;
         Ok(Self { provider })
@@ -240,12 +307,6 @@ impl IdentityStore {
             .try_into()
             .map_err(|_| anyhow!("invalid stored device ID"))?;
         let certificate_struct = DeviceCertificate::tls_deserialize(&mut certificate.as_slice())?;
-        let identity = SignatureKeyPair::read(
-            self.provider.storage(),
-            &identity_public,
-            SignatureScheme::ED25519,
-        )
-        .ok_or_else(|| anyhow!("identity private key is missing"))?;
         let device = SignatureKeyPair::read(
             self.provider.storage(),
             &signature_public,
@@ -256,17 +317,17 @@ impl IdentityStore {
         if certificate_struct.tbs.account.as_slice() != account.as_bytes()
             || certificate_struct.tbs.device_id != device_id
             || certificate_struct.tbs.signature_key.as_slice() != device.to_public_vec()
-            || certificate_struct.tbs.identity_key.as_slice() != identity.to_public_vec()
+            || certificate_struct.tbs.identity_key.as_slice() != identity_public
         {
             bail!("stored device certificate does not match its keys");
         }
-        Ok(Some(public_identity(
-            &account,
-            device_id,
-            &identity,
-            &device,
-            &certificate,
-        )))
+        Ok(Some(DeviceIdentity {
+            account,
+            device_id: hex::encode(device_id),
+            identity_public_key: BASE64.encode(identity_public),
+            signature_public_key: BASE64.encode(signature_public),
+            certificate: BASE64.encode(certificate),
+        }))
     }
 
     pub fn save_mail_key(&self, account: &str, private_key: &str) -> Result<()> {
@@ -592,7 +653,7 @@ fn public_identity(
     }
 }
 
-fn normalize_account(account: &str) -> Result<String> {
+pub(crate) fn normalize_account(account: &str) -> Result<String> {
     let account = account.trim().to_lowercase();
     if account.is_empty() || account.contains('/') || !account.contains('@') {
         bail!("a normalized bare JID is required");
@@ -600,13 +661,15 @@ fn normalize_account(account: &str) -> Result<String> {
     Ok(account)
 }
 
-fn random_bytes<const N: usize>(crypto: &(impl OpenMlsCrypto + OpenMlsRand)) -> Result<[u8; N]> {
+pub(crate) fn random_bytes<const N: usize>(
+    crypto: &(impl OpenMlsCrypto + OpenMlsRand),
+) -> Result<[u8; N]> {
     crypto
         .random_array::<N>()
         .map_err(|_| anyhow!("secure random generation failed"))
 }
 
-fn now_seconds() -> u64 {
+pub(crate) fn now_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

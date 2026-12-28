@@ -20,11 +20,17 @@ import {
 } from "./protocols/envelope.js";
 import {
   blobText,
+  buildApprove,
   buildCommit,
+  buildConfirm,
   buildDevicesRequest,
+  buildLinkRegister,
   buildParametersRequest,
   buildPublish,
   buildRegister,
+  buildRemoveDevice,
+  buildResetIdentity,
+  buildReveal,
   buildStateRequest,
   epochAttribute,
   encryptedPayload,
@@ -32,6 +38,7 @@ import {
   mlsControlChildren,
   parseDeviceList,
   requireMlsChild,
+  type MlsDeviceListEntry,
 } from "./protocols/mls.js";
 import {
   buildCreateSpace,
@@ -55,7 +62,7 @@ import {
 import { isTauri, native } from "./tauri.js";
 import { MailService, type MailSetupChallenge } from "./mail-service.js";
 
-export type ConnectionStatus = "disconnected" | "connecting" | "connected";
+export type ConnectionStatus = "disconnected" | "connecting" | "linking" | "connected";
 
 export interface ConnectOptions {
   jid: string;
@@ -65,12 +72,40 @@ export interface ConnectOptions {
   caCertificatePem?: string;
   recoveryCode?: string;
   mailService?: string;
+  resetIdentity?: boolean;
+  resetConfirmation?: string;
+}
+
+export interface ConnectResult {
+  jid: string;
+  status: "linking" | "connected";
+}
+
+export interface DeviceLinkState {
+  deviceId: string;
+  code: string | null;
+  certificateReady: boolean;
+  message: string;
+}
+
+export interface DeviceLinkRequest {
+  deviceId: string;
+  name?: string;
+  stage: "pending" | "confirm-sent" | "code-required";
+  signatureKey?: string;
+  signatureScheme?: string;
+  commitment?: string;
+  newNonce?: string;
 }
 
 export interface ConnectionStatusPayload {
   status: ConnectionStatus;
   jid?: string;
 }
+
+type MlsInitialization =
+  | { status: "ready"; replace: boolean }
+  | { status: "linking" };
 
 type XmppClient = ReturnType<typeof client> & any;
 type StatusListener = (payload: ConnectionStatusPayload) => void;
@@ -103,6 +138,13 @@ export class XmppService {
   private messageListeners = new Set<MessageListener>();
   private errorListeners = new Set<ErrorListener>();
   private spaceListeners = new Set<SpaceListener>();
+  private deviceLinkListeners = new Set<() => void>();
+  private linkRequestListeners = new Set<() => void>();
+  private deviceLink: DeviceLinkState | null = null;
+  private linkIdentityKey: string | null = null;
+  private linkCertificate: string | null = null;
+  private linkRequests = new Map<string, DeviceLinkRequest>();
+  private pendingMailOptions: { recoveryCode?: string; mailService?: string } = {};
   private ownPlaintext = new Map<string, ChatMessage>();
   private sequences = new GroupSequenceTracker();
   private knownSpaces = new Map<string, SpaceListEntry>();
@@ -141,6 +183,24 @@ export class XmppService {
     return () => this.spaceListeners.delete(listener);
   }
 
+  onDeviceLink(listener: () => void): () => void {
+    this.deviceLinkListeners.add(listener);
+    return () => this.deviceLinkListeners.delete(listener);
+  }
+
+  onLinkRequests(listener: () => void): () => void {
+    this.linkRequestListeners.add(listener);
+    return () => this.linkRequestListeners.delete(listener);
+  }
+
+  get deviceLinkState(): DeviceLinkState | null {
+    return this.deviceLink ? { ...this.deviceLink } : null;
+  }
+
+  get deviceLinkRequests(): DeviceLinkRequest[] {
+    return Array.from(this.linkRequests.values(), (request) => ({ ...request }));
+  }
+
   get mailReady(): boolean {
     return this.mail.ready;
   }
@@ -164,7 +224,10 @@ export class XmppService {
     await this.mail.markRead(topic, entryId, side);
   }
 
-  async connect(options: ConnectOptions): Promise<string> {
+  async connect(options: ConnectOptions): Promise<ConnectResult> {
+    if (options.resetIdentity && options.resetConfirmation !== "RESET") {
+      throw new Error("Zur Bestätigung bitte RESET eingeben.");
+    }
     if (this.xmpp) await this.disconnect();
     const account = bareJid(options.jid);
     const atIndex = account.indexOf("@");
@@ -206,6 +269,8 @@ export class XmppService {
       this.xmpp = null;
       this.ownJid = "";
       this.account = "";
+      this.clearLinkState();
+      this.pendingMailOptions = {};
       this.emitStatus({ status: "disconnected" });
     });
     xmpp.on("error", (error: unknown) => this.emitError(errorMessage(error)));
@@ -220,19 +285,23 @@ export class XmppService {
       await xmpp.start();
       this.ownJid = xmpp.jid?.toString?.() || this.ownJid || account;
       this.account = bareJid(this.ownJid || account);
-      const replaceKeyPackages = await this.initializeMlsDevice(xmpp);
-      await this.publishKeyPackages(xmpp, replaceKeyPackages);
-      await this.requestSpaceList(xmpp);
-      await this.mail.initialize(options.recoveryCode, options.mailService).catch((error: unknown) => {
-        this.emitError(errorMessage(error));
-        return false;
-      });
-      this.emitStatus({ status: "connected", jid: this.ownJid });
-      return this.ownJid;
+      this.pendingMailOptions = {
+        recoveryCode: options.recoveryCode,
+        mailService: options.mailService,
+      };
+      if (options.resetIdentity) await this.resetMlsIdentity(xmpp);
+      const initialization = await this.initializeMlsDevice(xmpp);
+      if (initialization.status === "linking") {
+        this.emitStatus({ status: "linking", jid: this.ownJid });
+        return { jid: this.ownJid, status: "linking" };
+      }
+      return await this.completeConnectedSession(xmpp, initialization.replace);
     } catch (error) {
       if (this.xmpp === xmpp) this.xmpp = null;
       this.ownJid = "";
       this.account = "";
+      this.clearLinkState();
+      this.pendingMailOptions = {};
       this.emitStatus({ status: "disconnected" });
       try {
         await xmpp.stop();
@@ -247,6 +316,8 @@ export class XmppService {
     this.xmpp = null;
     this.ownJid = "";
     this.account = "";
+    this.clearLinkState();
+    this.pendingMailOptions = {};
     this.activeGroup = null;
     this.ownPlaintext.clear();
     this.knownSpaces.clear();
@@ -534,8 +605,95 @@ export class XmppService {
     }
   }
 
+  private async handleDeviceLinkStanza(xmpp: XmppClient, stanza: Element): Promise<boolean> {
+    if (!this.isOwnDeviceHeadline(stanza)) return false;
+    if (mlsChild(stanza, "devices")) {
+      await this.handleDeviceListNotification(stanza);
+      return true;
+    }
+    const confirm = mlsChild(stanza, "confirm");
+    if (confirm) {
+      await this.handleLinkConfirm(xmpp, confirm);
+      return true;
+    }
+    const reveal = mlsChild(stanza, "reveal");
+    if (reveal) {
+      this.handleLinkReveal(reveal);
+      return true;
+    }
+    return false;
+  }
+
+  private isOwnDeviceHeadline(stanza: Element): boolean {
+    return stanza.attrs.type === "headline" &&
+      bareJid(stanza.attrs.from ?? "") === this.account &&
+      fullJid(stanza.attrs.to ?? "") === fullJid(this.ownJid) &&
+      !stanza.getChild("forwarded", "urn:xmpp:forward:0");
+  }
+
+  private async handleDeviceListNotification(stanza: Element): Promise<void> {
+    const deviceList = parseDeviceList(stanza);
+    const localIdentity = await native.mlsIdentity(this.account).catch(() => null);
+    const pendingIds = new Set<string>();
+    for (const device of deviceList.devices) {
+      if (device.status !== "pending" || device.id === localIdentity?.device_id) continue;
+      if (!device.signatureKey || !device.signatureScheme || !device.commitment) continue;
+      pendingIds.add(device.id);
+      const previous = this.linkRequests.get(device.id);
+      this.linkRequests.set(device.id, {
+        deviceId: device.id,
+        name: device.name,
+        stage: previous?.stage ?? "pending",
+        signatureKey: device.signatureKey,
+        signatureScheme: device.signatureScheme,
+        commitment: device.commitment,
+        newNonce: previous?.newNonce,
+      });
+    }
+    for (const deviceId of this.linkRequests.keys()) {
+      if (!pendingIds.has(deviceId)) this.linkRequests.delete(deviceId);
+    }
+    if (this.deviceLink) {
+      if (deviceList.identityKey && deviceList.identityKey !== this.linkIdentityKey) {
+        throw new Error("Die Identity-Keys der Geräteverknüpfung stimmen nicht überein.");
+      }
+      const ownDevice = deviceList.devices.find((device) => device.id === this.deviceLink?.deviceId);
+      if (ownDevice?.status === "active" && ownDevice.certificate) {
+        this.linkCertificate = ownDevice.certificate;
+        this.deviceLink.certificateReady = true;
+        this.deviceLink.message = "Das Bestandsgerät hat das Zertifikat ausgestellt. Prüfe und bestätige die Übernahme.";
+        this.emitDeviceLink();
+      }
+    }
+    this.emitLinkRequests();
+  }
+
+  private async handleLinkConfirm(xmpp: XmppClient, confirm: Element): Promise<void> {
+    if (!this.deviceLink || confirm.attrs.device !== this.deviceLink.deviceId) return;
+    const identityKey = confirm.attrs["identity-key"];
+    const existingNonce = confirm.attrs.nonce;
+    if (!identityKey || identityKey !== this.linkIdentityKey || !existingNonce) {
+      throw new Error("Ungültige Link-Bestätigung.");
+    }
+    const newNonce = await native.mlsRevealLink(this.account);
+    await this.iqRequest(xmpp, "set", buildReveal(this.deviceLink.deviceId, newNonce));
+    const code = await native.mlsLinkNumber(this.account, identityKey, existingNonce);
+    this.deviceLink.code = `${code.slice(0, 3)} ${code.slice(3)}`;
+    this.deviceLink.message = "Gib diesen Code auf dem Bestandsgerät ein.";
+    this.emitDeviceLink();
+  }
+
+  private handleLinkReveal(reveal: Element): void {
+    const request = this.linkRequests.get(reveal.attrs.device);
+    if (!request || request.stage !== "confirm-sent" || !reveal.attrs.nonce) return;
+    request.newNonce = reveal.attrs.nonce;
+    request.stage = "code-required";
+    this.emitLinkRequests();
+  }
+
   private async handleMessage(xmpp: XmppClient, stanza: Element): Promise<void> {
     if (stanza.attrs.type === "error") return;
+    if (await this.handleDeviceLinkStanza(xmpp, stanza)) return;
     if (await this.mail.handleStanza(stanza)) return;
     const spaceList = stanza.getChild("spaces", GROUPS_NAMESPACE);
     if (spaceList) {
@@ -762,7 +920,36 @@ export class XmppService {
     }
   }
 
-  private async initializeMlsDevice(xmpp: XmppClient): Promise<boolean> {
+  private async resetMlsIdentity(xmpp: XmppClient): Promise<void> {
+    const identity = await native.mlsPrepareReset(this.account);
+    try {
+      const response = await this.iqRequest(xmpp, "set", buildResetIdentity(identity));
+      const registered = requireMlsChild(response, "registered");
+      if (registered.attrs.status !== "active") {
+        throw new Error(`Identitäts-Reset wurde nicht aktiviert (Status: ${registered.attrs.status ?? "unbekannt"}).`);
+      }
+      await native.mlsCommitReset(this.account, identity.identity_public_key);
+    } catch (error) {
+      await native.mlsAbortReset(this.account).catch(() => false);
+      throw error;
+    }
+  }
+
+  private async completeConnectedSession(xmpp: XmppClient, replace: boolean): Promise<ConnectResult> {
+    await this.publishKeyPackages(xmpp, replace);
+    await this.requestSpaceList(xmpp);
+    await this.mail.initialize(
+      this.pendingMailOptions.recoveryCode,
+      this.pendingMailOptions.mailService,
+    ).catch((error: unknown) => {
+      this.emitError(errorMessage(error));
+      return false;
+    });
+    this.emitStatus({ status: "connected", jid: this.ownJid });
+    return { jid: this.ownJid, status: "connected" };
+  }
+
+  private async initializeMlsDevice(xmpp: XmppClient): Promise<MlsInitialization> {
     const localIdentity = await native.mlsIdentity(this.account);
     const response = await this.iqRequest(
       xmpp,
@@ -771,27 +958,33 @@ export class XmppService {
     );
     const deviceList = parseDeviceList(response);
     if (deviceList.identityKey) {
+      if (!localIdentity || deviceList.identityKey !== localIdentity.identity_public_key) {
+        const pendingReset = await native.mlsPendingReset(this.account);
+        if (pendingReset?.identity_public_key === deviceList.identityKey) {
+          await native.mlsCommitReset(this.account, deviceList.identityKey);
+          return this.initializeMlsDevice(xmpp);
+        }
+      }
       if (!localIdentity) {
-        throw new Error(
-          "Auf dem Server existiert bereits eine MLS-Identität. Device-Linking oder Recovery ist erforderlich.",
-        );
+        await this.beginDeviceLink(xmpp, deviceList);
+        return { status: "linking" };
       }
       if (deviceList.identityKey !== localIdentity.identity_public_key) {
-        throw new Error("Die lokale MLS-Identität passt nicht zur Identität auf dem Server. Recovery ist erforderlich.");
+        throw new Error(
+          "Die lokale MLS-Identität passt nicht zur Identität auf dem Server. Verknüpfe dieses Gerät oder setze die Identität ausdrücklich zurück.",
+        );
       }
       const ownDevice = deviceList.devices.find((device) => device.id === localIdentity.device_id);
       if (!ownDevice) {
         throw new Error(
-          "Dieses MLS-Gerät ist auf dem Server nicht mehr registriert. Device-Linking oder Recovery ist erforderlich.",
+          "Dieses MLS-Gerät ist auf dem Server nicht mehr registriert. Verknüpfe es erneut oder setze die Identität zurück.",
         );
       }
-      if (ownDevice.status === "dormant") return true;
+      if (ownDevice.status === "dormant") return { status: "ready", replace: true };
       if (ownDevice.status !== "active") {
-        throw new Error(
-          `MLS-Gerät ist nicht aktiv (Status: ${ownDevice.status ?? "unbekannt"}). Device-Linking oder Recovery ist erforderlich.`,
-        );
+        throw new Error(`MLS-Gerät ist nicht aktiv (Status: ${ownDevice.status ?? "unbekannt"}).`);
       }
-      return false;
+      return { status: "ready", replace: false };
     }
     if (deviceList.devices.length > 0) {
       throw new Error("MLS-Geräteliste ist ohne Identity-Key unvollständig.");
@@ -802,10 +995,122 @@ export class XmppService {
     const registered = requireMlsChild(registration, "registered");
     if (registered.attrs.status !== "active") {
       throw new Error(
-        `MLS-Gerät wurde nicht aktiviert (Status: ${registered.attrs.status ?? "unbekannt"}). Device-Linking ist erforderlich.`,
+        `MLS-Gerät wurde nicht aktiviert (Status: ${registered.attrs.status ?? "unbekannt"}).`,
       );
     }
-    return false;
+    return { status: "ready", replace: false };
+  }
+
+  private async beginDeviceLink(
+    xmpp: XmppClient,
+    deviceList: { identityKey: string | null; devices: MlsDeviceListEntry[] },
+  ): Promise<void> {
+    const identityKey = deviceList.identityKey;
+    if (!identityKey) throw new Error("MLS-Identity-Key fehlt.");
+    let pending = await native.mlsPendingLink(this.account);
+    const ownDevice = pending
+      ? deviceList.devices.find((device) => device.id === pending?.device_id)
+      : undefined;
+    if (pending && ownDevice?.status === "active") {
+      if (!ownDevice.certificate) throw new Error("Aktives Link-Gerät ohne Zertifikat.");
+      this.linkIdentityKey = identityKey;
+      this.linkCertificate = ownDevice.certificate;
+      this.deviceLink = {
+        deviceId: pending.device_id,
+        code: null,
+        certificateReady: true,
+        message: "Das Bestandsgerät hat das Zertifikat ausgestellt. Prüfe und bestätige die Übernahme.",
+      };
+      this.emitDeviceLink();
+      return;
+    }
+    if (!pending || !ownDevice || ownDevice.status !== "pending") {
+      pending = await native.mlsBeginLink(this.account);
+      const response = await this.iqRequest(xmpp, "set", buildLinkRegister(pending));
+      const registered = requireMlsChild(response, "registered");
+      if (registered.attrs.status !== "pending") {
+        throw new Error(`Geräteverknüpfung wurde nicht als pending registriert (Status: ${registered.attrs.status ?? "unbekannt"}).`);
+      }
+    }
+    this.linkIdentityKey = identityKey;
+    this.linkCertificate = null;
+    this.deviceLink = {
+      deviceId: pending.device_id,
+      code: null,
+      certificateReady: false,
+      message: "Anfrage gesendet. Starte die Bestätigung auf einem bestehenden Gerät.",
+    };
+    this.emitDeviceLink();
+  }
+
+  async retryDeviceLink(): Promise<void> {
+    const xmpp = this.requireConnection();
+    const response = await this.iqRequest(xmpp, "get", buildDevicesRequest());
+    await this.beginDeviceLink(xmpp, parseDeviceList(response));
+  }
+
+  async completeDeviceLink(): Promise<ConnectResult> {
+    const xmpp = this.requireConnection();
+    if (!this.deviceLink || !this.linkIdentityKey || !this.linkCertificate) {
+      throw new Error("Es liegt kein bestätigtes Link-Zertifikat vor.");
+    }
+    await native.mlsCompleteLink(
+      this.account,
+      this.linkCertificate,
+      this.linkIdentityKey,
+    );
+    this.clearLinkState();
+    try {
+      return await this.completeConnectedSession(xmpp, false);
+    } catch (error) {
+      await this.disconnect();
+      throw error;
+    }
+  }
+
+  async beginDeviceApproval(deviceId: string): Promise<void> {
+    const xmpp = this.requireConnection();
+    const request = this.linkRequests.get(deviceId);
+    if (!request?.signatureKey || !request.signatureScheme || !request.commitment) {
+      throw new Error("Unvollständige Geräteanfrage.");
+    }
+    const identity = await native.mlsIdentity(this.account);
+    if (!identity) throw new Error("Lokale MLS-Identität fehlt.");
+    const nonce = await native.mlsBeginApproval(
+      this.account,
+      deviceId,
+      request.signatureKey,
+      request.signatureScheme,
+      request.commitment,
+    );
+    await this.iqRequest(xmpp, "set", buildConfirm(deviceId, identity.identity_public_key, nonce));
+    request.stage = "confirm-sent";
+    this.emitLinkRequests();
+  }
+
+  async approveDevice(deviceId: string, enteredCode: string): Promise<void> {
+    const xmpp = this.requireConnection();
+    const request = this.linkRequests.get(deviceId);
+    if (!request?.newNonce) throw new Error("Die Nonce des neuen Geräts fehlt noch.");
+    try {
+      const certificate = await native.mlsApproveLink(
+        this.account,
+        deviceId,
+        request.newNonce,
+        enteredCode,
+      );
+      await this.iqRequest(xmpp, "set", buildApprove(deviceId, certificate));
+      this.linkRequests.delete(deviceId);
+      this.emitLinkRequests();
+    } catch (error) {
+      const message = errorMessage(error);
+      if (message.includes("link code mismatch") || message.includes("link commitment mismatch")) {
+        await this.iqRequest(xmpp, "set", buildRemoveDevice(deviceId)).catch(() => undefined);
+        this.linkRequests.delete(deviceId);
+        this.emitLinkRequests();
+      }
+      throw error;
+    }
   }
 
   private async publishKeyPackages(xmpp: XmppClient, replace = false): Promise<void> {
@@ -922,6 +1227,21 @@ export class XmppService {
       const oldest = this.ownPlaintext.keys().next().value;
       if (oldest) this.ownPlaintext.delete(oldest);
     }
+  }
+
+  private clearLinkState(): void {
+    this.deviceLink = null;
+    this.linkIdentityKey = null;
+    this.linkCertificate = null;
+    this.linkRequests.clear();
+  }
+
+  private emitDeviceLink(): void {
+    for (const listener of this.deviceLinkListeners) listener();
+  }
+
+  private emitLinkRequests(): void {
+    for (const listener of this.linkRequestListeners) listener();
   }
 
   private emitMessage(message: IncomingMessage): void {

@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use tls_codec::{Deserialize as _, Serialize as _};
 
 use crate::{
-    identity::{verify_certificate, DeviceIdentity, IdentityStore},
+    identity::{normalize_account, verify_certificate, DeviceIdentity, IdentityStore},
     protocol::{ConversationType, DeviceCertificate, StanzaBinding, XmppConversation},
     DEVICE_CERTIFICATE_EXTENSION, MLS_CIPHERSUITE, XMPP_CONVERSATION_EXTENSION,
 };
@@ -119,6 +119,49 @@ impl MlsEngine {
 
     pub fn create_identity(&self, account: &str, not_before: u64) -> Result<DeviceIdentity> {
         self.identities.create_first_device(account, not_before)
+    }
+
+    pub fn prepare_identity_reset(&self, account: &str, not_before: u64) -> Result<DeviceIdentity> {
+        self.identities.prepare_identity_reset(account, not_before)
+    }
+
+    pub fn commit_identity_reset(
+        &mut self,
+        account: &str,
+        expected_identity_key: Option<&str>,
+    ) -> Result<DeviceIdentity> {
+        let account = normalize_account(account)?;
+        let identity = self
+            .identities
+            .commit_identity_reset(&account, expected_identity_key)?;
+        self.clear_account_state(&account);
+        Ok(identity)
+    }
+
+    pub fn abort_identity_reset(&self, account: &str) -> Result<bool> {
+        self.identities.abort_identity_reset(account)
+    }
+
+    fn clear_account_state(&mut self, account: &str) {
+        let group_keys: Vec<(String, String)> = self
+            .groups
+            .keys()
+            .filter(|(account_name, _)| account_name == account)
+            .cloned()
+            .collect();
+        for key in group_keys {
+            if let Some((_, mut group)) = self.groups.remove_entry(&key) {
+                let _ = group.delete(self.identities.provider().storage());
+            }
+        }
+        self.conversations
+            .retain(|(account_name, _), _| account_name != account);
+        self.pending_remote_commits
+            .retain(|(account_name, _), _| account_name != account);
+        self.pending_external_commits
+            .retain(|(account_name, _)| account_name != account);
+        self.processed_stanzas
+            .retain(|(account_name, _, _)| account_name != account);
     }
 
     pub fn generate_key_package(&self, account: &str, last_resort: bool) -> Result<KeyPackageData> {
