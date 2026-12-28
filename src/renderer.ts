@@ -43,15 +43,12 @@ interface RendererState {
   mailSetup: MailSetupChallenge | null;
   mailSetupCode: string;
   mailSetupConfirmed: boolean;
-  resetPassword: string;
-  resetConfirmation: string;
   approvalCodes: Map<string, string>;
   pairingResetConfirmation: string;
   login: {
     jid: string;
     password: string;
     service: string;
-    recoveryCode: string;
     mailService: string;
   };
   error: string | null;
@@ -77,15 +74,12 @@ const state: RendererState = {
   mailSetup: null,
   mailSetupCode: "",
   mailSetupConfirmed: false,
-  resetPassword: "",
-  resetConfirmation: "",
   approvalCodes: new Map(),
   pairingResetConfirmation: "",
   login: {
     jid: "",
     password: "",
     service: "",
-    recoveryCode: "",
     mailService: "",
   },
   error: null,
@@ -169,14 +163,15 @@ function renderLogin(root: HTMLElement): void {
         <form id="login-form" class="login-form">
           <label><span>JID</span><input id="login-jid" autocomplete="username" placeholder="name@example.org" required /></label>
           <label><span>Passwort</span><input id="login-password" type="password" autocomplete="current-password" required /></label>
-          <label><span>XMPP-Service (leer = automatisch)</span><input id="login-service" placeholder="SRV-Autodetect oder xmpps://example.org:5223" /></label>
-          <label><span>Recovery-Code (nur zur Mail-Wiederherstellung)</span><input id="login-recovery" autocomplete="off" placeholder="32 Base32-Zeichen" /></label>
-          <label><span>Mail-Service (optional)</span><input id="login-mail-service" placeholder="mail.example.org" /></label>
+          <details class="advanced-settings">
+            <summary>Erweiterte Einstellungen</summary>
+            <label><span>XMPP-Service (leer = automatisch)</span><input id="login-service" placeholder="SRV-Autodetect oder xmpps://example.org:5223" /></label>
+            <label><span>Mail-Service (optional)</span><input id="login-mail-service" placeholder="mail.example.org" /></label>
+          </details>
           <button id="login-submit" type="submit">Verbinden</button>
         </form>
         <p id="login-error" class="form-error" role="alert" hidden></p>
         <p class="login-hint">Ohne Service-Angabe wird <code>_xmpps-client._tcp.&lt;JID-Domain&gt;</code> per SRV gesucht, sonst die JID-Domain auf Port 5223 verwendet. STARTTLS, WebSocket und Legacy-Login sind deaktiviert.</p>
-        ${renderResetForm()}
         <details class="log-panel" open>
           <summary>Verbindungs-Logs</summary>
           <pre id="log-panel"></pre>
@@ -187,16 +182,14 @@ function renderLogin(root: HTMLElement): void {
   const jidInput = byId<HTMLInputElement>("login-jid");
   const passwordInput = byId<HTMLInputElement>("login-password");
   const serviceInput = byId<HTMLInputElement>("login-service");
-  const recoveryInput = byId<HTMLInputElement>("login-recovery");
   const mailServiceInput = byId<HTMLInputElement>("login-mail-service");
   const submitButton = byId<HTMLButtonElement>("login-submit");
   const error = byId<HTMLParagraphElement>("login-error");
   jidInput.value = state.login.jid;
   passwordInput.value = state.login.password;
   serviceInput.value = state.login.service;
-  recoveryInput.value = state.login.recoveryCode;
   mailServiceInput.value = state.login.mailService;
-  for (const input of [jidInput, passwordInput, serviceInput, recoveryInput, mailServiceInput]) {
+  for (const input of [jidInput, passwordInput, serviceInput, mailServiceInput]) {
     input.disabled = state.busy;
   }
   submitButton.disabled = state.busy;
@@ -206,35 +199,23 @@ function renderLogin(root: HTMLElement): void {
   jidInput.addEventListener("input", () => { state.login.jid = jidInput.value; });
   passwordInput.addEventListener("input", () => { state.login.password = passwordInput.value; });
   serviceInput.addEventListener("input", () => { state.login.service = serviceInput.value; });
-  recoveryInput.addEventListener("input", () => { state.login.recoveryCode = recoveryInput.value; });
   mailServiceInput.addEventListener("input", () => { state.login.mailService = mailServiceInput.value; });
   byId<HTMLFormElement>("login-form").addEventListener("submit", (event) => {
     event.preventDefault();
     void connect();
   });
-  installResetForm();
   updateLogPanel();
 }
 
-async function connect(reset = false): Promise<void> {
+async function connect(): Promise<void> {
   state.error = null;
   state.busy = true;
   render();
   try {
-    const result = await xmppService.connect(reset ? {
-      ...state.login,
-      password: state.resetPassword,
-      resetIdentity: true,
-      resetConfirmation: state.resetConfirmation,
-    } : { ...state.login });
+    const result = await xmppService.connect({ ...state.login });
     state.ownJid = result.jid;
     state.status = result.status;
     state.login.password = "";
-    state.login.recoveryCode = "";
-    if (result.status !== "linking") {
-      state.resetPassword = "";
-      state.resetConfirmation = "";
-    }
   } catch (error) {
     state.status = "disconnected";
     state.error = errorMessage(error);
@@ -242,39 +223,6 @@ async function connect(reset = false): Promise<void> {
     state.busy = false;
     render();
   }
-}
-
-function renderResetForm(): string {
-  return `
-    <details class="reset-panel">
-      <summary>Identität verloren? Reset</summary>
-      <p>Der Reset entfernt alle bisherigen MLS-Geräte. Kontakte sehen die Identitätsänderung; alte MLS-Zustände werden nicht übernommen.</p>
-      <form id="reset-form" class="login-form">
-        <label><span>Frisches Passwort</span><input id="reset-password" type="password" autocomplete="current-password" required /></label>
-        <label><span>Zur Bestätigung RESET eingeben</span><input id="reset-confirmation" autocomplete="off" placeholder="RESET" required /></label>
-        <button id="reset-submit" class="danger-button" type="submit">MLS-Identität zurücksetzen</button>
-      </form>
-    </details>
-  `;
-}
-
-function installResetForm(): void {
-  const form = document.getElementById("reset-form") as HTMLFormElement | null;
-  if (!form) return;
-  const password = byId<HTMLInputElement>("reset-password");
-  const confirmation = byId<HTMLInputElement>("reset-confirmation");
-  const submit = byId<HTMLButtonElement>("reset-submit");
-  password.value = state.resetPassword;
-  confirmation.value = state.resetConfirmation;
-  password.disabled = state.busy;
-  confirmation.disabled = state.busy;
-  submit.disabled = state.busy;
-  password.addEventListener("input", () => { state.resetPassword = password.value; });
-  confirmation.addEventListener("input", () => { state.resetConfirmation = confirmation.value; });
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    void connect(true);
-  });
 }
 
 function renderLinking(root: HTMLElement): void {
@@ -295,7 +243,6 @@ function renderLinking(root: HTMLElement): void {
           <button id="linking-settings" class="secondary-button" type="button">Einstellungen</button>
         </div>
         <p id="login-error" class="form-error" role="alert" hidden></p>
-        ${renderResetForm()}
       </section>
     </main>
   `;
@@ -323,7 +270,6 @@ function renderLinking(root: HTMLElement): void {
     state.settingsOpen = true;
     render();
   });
-  installResetForm();
 }
 
 async function retryDeviceLink(): Promise<void> {
@@ -365,8 +311,6 @@ async function completeDeviceLink(): Promise<void> {
     state.status = result.status;
     state.settingsOpen = false;
     state.pairingResetConfirmation = "";
-    state.resetPassword = "";
-    state.resetConfirmation = "";
   } catch (error) {
     state.error = errorMessage(error);
   } finally {
@@ -385,8 +329,6 @@ async function continueDegraded(): Promise<void> {
     state.status = result.status;
     state.settingsOpen = false;
     state.pairingResetConfirmation = "";
-    state.resetPassword = "";
-    state.resetConfirmation = "";
   } catch (error) {
     state.error = errorMessage(error);
   } finally {
@@ -1121,8 +1063,6 @@ xmppService.onStatus((payload) => {
     state.composeBody = "";
     state.mailSetup = null;
     state.approvalCodes.clear();
-    state.resetPassword = "";
-    state.resetConfirmation = "";
   }
   render();
 });
