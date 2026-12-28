@@ -60,7 +60,7 @@ test("Identitätskonflikt ergibt identity-choice statt Degraded-Login", async ()
   assert.deepEqual(statuses, ["identity-choice"]);
 });
 
-test("Eingeschränkter Login bleibt best-effort und blockiert MLS-Versand", async () => {
+test("Automatischer Degraded-Fallback bleibt best-effort und blockiert MLS-Versand", async () => {
   const service = serviceWith();
   let published = false;
   service.publishKeyPackages = async () => { published = true; };
@@ -70,7 +70,7 @@ test("Eingeschränkter Login bleibt best-effort und blockiert MLS-Versand", asyn
   const errors = [];
   service.onStatus((payload) => statuses.push(payload.status));
   service.onError((message) => errors.push(message));
-  assert.deepEqual(await service.continueDegraded(), { jid: ownJid, status: "degraded" });
+  assert.deepEqual(await service.completeDegradedSession(service.xmpp), { jid: ownJid, status: "degraded" });
   assert.equal(published, false);
   assert.deepEqual(statuses, ["degraded"]);
   assert.equal(errors.some((message) => message.includes("spaces forbidden")), true);
