@@ -214,6 +214,7 @@ test("Space-Nachrichten binden Envelope an Actor und vollen Channel", async () =
     kind: "group",
   });
   nativeMock(async (command, args) => {
+    if (command === "mls_group_state") return groupState;
     if (command === "mls_process_application") {
       assert.equal(args.conversationJid, spaceJid);
       return { kind: "application", plaintext: Buffer.from(envelope).toString("base64"),
@@ -278,6 +279,7 @@ test("Ein in einen anderen Channel replayter Envelope wird nicht als Nachricht a
     kind: "group",
   });
   nativeMock(async (command) => {
+    if (command === "mls_group_state") return groupState;
     if (command === "mls_process_application") {
       return { kind: "application", plaintext: Buffer.from(envelope).toString("base64"),
         epoch: 1, commit: null, sender_account: "alice@a.example", sender_device: "alice-device" };
@@ -306,5 +308,48 @@ test("Ein in einen anderen Channel replayter Envelope wird nicht als Nachricht a
   assert.equal(messages[0].decryptionError, true);
   assert.notEqual(messages[0].body, "Replay");
   assert.match(errors[0], /Actor, Channel/);
+  delete globalThis.window;
+});
+
+test("Empfang ensures MLS-Gruppe vor der Entschlüsselung", async () => {
+  const calls = [];
+  const envelope = buildEnvelope({
+    from: "alice@a.example",
+    to: "bob@b.example",
+    body: "Hallo Bob",
+    timestamp: "2026-01-01T00:00:00.000Z",
+    kind: "direct",
+  });
+  nativeMock(async (command, args) => {
+    calls.push(command);
+    if (command === "mls_group_state") return groupState;
+    if (command === "mls_process_application") {
+      return { kind: "application", plaintext: Buffer.from(envelope).toString("base64"),
+        epoch: 1, commit: null, sender_account: "alice@a.example", sender_device: "alice-device" };
+    }
+    throw new Error(`Unerwarteter Befehl ${command}`);
+  });
+  const messages = [];
+  const service = serviceWith({ send: async () => undefined });
+  service.account = "bob@b.example";
+  service.ownJid = "bob@b.example/phone";
+  service.onMessage((message) => messages.push(message));
+  const route = {
+    key: "bob@b.example|alice@a.example",
+    conversationJid: "alice@a.example",
+    channelJid: null,
+    logJid: null,
+    directPeer: "alice@a.example",
+    kind: "direct",
+    dsJid: "ds.example.org",
+  };
+  const stanza = xml("message", { id: "direct-1", type: "chat", from: "alice@a.example/phone", to: "bob@b.example" },
+    xml("encrypted", { xmlns: "urn:xmpp:mls:0" }, "Y2lwaGVy"));
+  await service.processContent({}, stanza, route);
+  assert.ok(calls.includes("mls_group_state"), "mls_group_state muss vor mls_process_application aufgerufen werden");
+  assert.ok(calls.indexOf("mls_group_state") < calls.indexOf("mls_process_application"),
+    "mls_group_state muss VOR mls_process_application aufgerufen werden");
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].body, "Hallo Bob");
   delete globalThis.window;
 });
