@@ -79,12 +79,15 @@ test("Neues Gerät reveals, zeigt den Code und bestätigt das Zertifikat ausdrü
   service.linkIdentityKey = identity.identity_public_key;
   service.completeConnectedSession = async () => ({ jid: ownJid, status: "connected" });
   try {
-    await service.handleLinkConfirm(xmpp, xml("confirm", {
+    assert.equal(await service.handleDeviceLinkStanza(xmpp, xml("message", {
+      type: "normal",
+      from: account,
+    }, xml("confirm", {
       xmlns: "urn:xmpp:mls:0",
       device: pending.device_id,
       "identity-key": identity.identity_public_key,
       nonce: "ZXhpc3Rpbmctbm9uY2U=",
-    }));
+    }))), true);
     assert.equal(service.deviceLinkState.code, "827 876");
     assert.deepEqual(order, [
       "native:mls_reveal_link",
@@ -145,11 +148,14 @@ test("Bestandsgerät bestätigt erst nach Reveal und eingegebenem Code", async (
   try {
     await service.beginDeviceApproval(pending.device_id);
     assert.equal(service.deviceLinkRequests[0].stage, "confirm-sent");
-    service.handleLinkReveal(xml("reveal", {
+    assert.equal(await service.handleDeviceLinkStanza(xmpp, xml("message", {
+      type: "normal",
+      from: account,
+    }, xml("reveal", {
       xmlns: "urn:xmpp:mls:0",
       device: pending.device_id,
       nonce: "bmV3LW5vbmNl",
-    }));
+    }))), true);
     assert.equal(service.deviceLinkRequests[0].stage, "code-required");
     await service.approveDevice(pending.device_id, "827876");
     assert.equal(service.deviceLinkRequests.length, 0);
@@ -160,6 +166,72 @@ test("Bestandsgerät bestätigt erst nach Reveal und eingegebenem Code", async (
       "native:mls_approve_link",
       "approve",
     ]);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test("Bestandsgerät übernimmt pending Anfragen aus Device-Notifications", async () => {
+  nativeMock(async (command) => {
+    if (command === "mls_identity") return identity;
+    throw new Error(`Unerwarteter Befehl ${command}`);
+  });
+  const service = serviceWith({});
+  try {
+    assert.equal(await service.handleDeviceLinkStanza({}, xml("message", {
+      type: "normal",
+      from: account,
+    }, xml("devices", {
+      xmlns: "urn:xmpp:mls:0",
+      "identity-key": identity.identity_public_key,
+    },
+      xml("device", { id: identity.device_id, status: "active" }),
+      xml("device", {
+        id: pending.device_id,
+        status: "pending",
+        name: "Neues Gerät",
+      },
+        xml("signature-key", { scheme: "0x0807" }, pending.signature_public_key),
+        xml("commitment", {}, pending.commitment),
+      ),
+    ))), true);
+    assert.equal(service.deviceLinkRequests.length, 1);
+    assert.equal(service.deviceLinkRequests[0].deviceId, pending.device_id);
+    assert.equal(service.deviceLinkRequests[0].stage, "pending");
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test("Bestandsgerät übernimmt pending Anfragen aus der Login-Geräteliste", async () => {
+  nativeMock(async (command) => {
+    if (command === "mls_identity") return identity;
+    throw new Error(`Unerwarteter Befehl ${command}`);
+  });
+  const xmpp = {
+    iqCaller: {
+      request: async () => xml("iq", { type: "result" }, xml("devices", {
+        xmlns: "urn:xmpp:mls:0",
+        "identity-key": identity.identity_public_key,
+      },
+        xml("device", { id: identity.device_id, status: "active" }),
+        xml("device", {
+          id: pending.device_id,
+          status: "pending",
+          name: "Neues Gerät",
+        },
+          xml("signature-key", { scheme: "0x0807" }, pending.signature_public_key),
+          xml("commitment", {}, pending.commitment),
+        ),
+      )),
+    },
+  };
+  const service = serviceWith(xmpp);
+  try {
+    assert.deepEqual(await service.initializeMlsDevice(xmpp), { status: "ready", replace: false });
+    assert.equal(service.deviceLinkRequests.length, 1);
+    assert.equal(service.deviceLinkRequests[0].deviceId, pending.device_id);
+    assert.equal(service.deviceLinkRequests[0].stage, "pending");
   } finally {
     delete globalThis.window;
   }
@@ -296,7 +368,7 @@ test("Ein serverseitig bestätigter staged Reset wird ohne Altidentität abgesch
   }
 });
 
-test("Fremde und weitergeleitete Device-Headlines werden ignoriert", async () => {
+test("Fremde, falsch adressierte und weitergeleitete Device-Notifications werden ignoriert", async () => {
   const service = serviceWith({});
   const confirm = xml("confirm", {
     xmlns: "urn:xmpp:mls:0",
@@ -314,6 +386,12 @@ test("Fremde und weitergeleitete Device-Headlines werden ignoriert", async () =>
     from: account,
     to: ownJid,
   }, xml("forwarded", { xmlns: "urn:xmpp:forward:0" }, confirm));
+  const wrongRecipient = xml("message", {
+    type: "normal",
+    from: account,
+    to: "bob@b.example/phone",
+  }, confirm);
   assert.equal(await service.handleDeviceLinkStanza({}, foreign), false);
   assert.equal(await service.handleDeviceLinkStanza({}, forwarded), false);
+  assert.equal(await service.handleDeviceLinkStanza({}, wrongRecipient), false);
 });
