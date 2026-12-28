@@ -196,9 +196,20 @@ button:hover:not(:disabled) {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 12px;
   padding: max(18px, env(safe-area-inset-top)) 18px 18px;
   border-bottom: 1px solid #334155;
+}
+
+.account-actions {
+  display: flex;
+  width: 100%;
+  gap: 8px;
+}
+
+.account-panel .account-actions .secondary-button {
+  flex: 1;
 }
 
 .account-panel .secondary-button {
@@ -223,6 +234,41 @@ button:hover:not(:disabled) {
   font-size: 13px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.app-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding: 10px;
+  border-bottom: 1px solid #334155;
+}
+
+.app-tab {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 9px 6px;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 12px;
+}
+
+.app-tab:hover:not(:disabled),
+.app-tab.active {
+  background: #0e7490;
+  color: #ecfeff;
+}
+
+.tab-count {
+  min-width: 18px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgb(2 6 23 / 45%);
+  font-size: 10px;
+  text-align: center;
 }
 
 .conversation-sections {
@@ -525,6 +571,22 @@ button:hover:not(:disabled) {
     padding-left: 14px;
   }
 
+  .settings-backdrop {
+    padding: 10px;
+  }
+
+  .settings-panel {
+    max-height: calc(100dvh - 20px);
+  }
+
+  .settings-content {
+    padding: 12px;
+  }
+
+  .settings-logs {
+    margin: 0 12px 12px;
+  }
+
   .own-jid {
     max-width: 220px;
   }
@@ -737,6 +799,94 @@ button:hover:not(:disabled) {
 
 .danger-button:hover:not(:disabled) {
   background: #b91c1c;
+}
+
+.settings-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgb(2 6 23 / 80%);
+}
+
+.settings-panel {
+  width: min(680px, 100%);
+  max-height: calc(100dvh - 48px);
+  overflow-y: auto;
+  border: 1px solid #475569;
+  border-radius: 14px;
+  background: #0f172a;
+  box-shadow: 0 24px 80px rgb(0 0 0 / 55%);
+}
+
+.settings-header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 18px;
+  border-bottom: 1px solid #334155;
+  background: #0f172a;
+}
+
+.settings-header h2 {
+  margin: 0;
+  font-size: 18px;
+}
+
+.settings-header .secondary-button {
+  padding: 7px 10px;
+  font-size: 12px;
+}
+
+.settings-content {
+  display: grid;
+  gap: 16px;
+  padding: 18px;
+}
+
+.settings-section {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid #1e293b;
+  border-radius: 10px;
+  background: rgb(30 41 59 / 35%);
+}
+
+.settings-section-title {
+  margin: 0;
+  color: #e2e8f0;
+  font-size: 14px;
+}
+
+.settings-hint,
+.settings-status {
+  margin: 0;
+  color: #94a3b8;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.settings-status {
+  color: #e2e8f0;
+}
+
+.settings-link-requests {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.settings-logs {
+  margin: 0 18px 18px;
 }
 
 .link-requests {
