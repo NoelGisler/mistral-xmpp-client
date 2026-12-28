@@ -43,7 +43,7 @@ function result() {
   return xml("iq", { type: "result" });
 }
 
-test("Neues Gerät reveals, zeigt den Code und bestätigt das Zertifikat ausdrücklich", async () => {
+test("Neues Gerät reveals, zeigt den Code und aktiviert sich nach Zertifikat automatisch", async () => {
   const order = [];
   nativeMock(async (command, args) => {
     order.push(`native:${command}`);
@@ -77,7 +77,12 @@ test("Neues Gerät reveals, zeigt den Code und bestätigt das Zertifikat ausdrü
     message: "waiting",
   };
   service.linkIdentityKey = identity.identity_public_key;
-  service.completeConnectedSession = async () => ({ jid: ownJid, status: "connected" });
+  service.completeConnectedSession = async () => {
+    service.emitStatus({ status: "connected", jid: ownJid });
+    return { jid: ownJid, status: "connected" };
+  };
+  const statuses = [];
+  service.onStatus((payload) => statuses.push(payload.status));
   try {
     assert.equal(await service.handleDeviceLinkStanza(xmpp, xml("message", {
       type: "normal",
@@ -106,9 +111,12 @@ test("Neues Gerät reveals, zeigt den Code und bestätigt das Zertifikat ausdrü
       id: pending.device_id,
       status: "active",
     }, xml("certificate", {}, "Y2VydA==")))));
-    assert.equal(service.deviceLinkState.certificateReady, true);
-    assert.deepEqual(await service.completeDeviceLink(), { jid: ownJid, status: "connected" });
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
     assert.equal(service.deviceLinkState, null);
+    assert.ok(order.includes("native:mls_complete_link"));
+    assert.deepEqual(statuses, ["connected"]);
   } finally {
     delete globalThis.window;
   }

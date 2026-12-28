@@ -365,10 +365,6 @@ export class XmppService {
     }
   }
 
-  async continueDegraded(): Promise<ConnectResult> {
-    return this.completeDegradedSession(this.requireConnection());
-  }
-
   setActiveGroup(jid: string | null): void {
     this.activeGroup = jid ? normalizeChannelJid(jid) : null;
   }
@@ -704,11 +700,14 @@ export class XmppService {
         throw new Error("Die Identity-Keys der Geräteverknüpfung stimmen nicht überein.");
       }
       const ownDevice = deviceList.devices.find((device) => device.id === this.deviceLink?.deviceId);
-      if (ownDevice?.status === "active" && ownDevice.certificate) {
+      if (ownDevice?.status === "active" && ownDevice.certificate && !this.deviceLink.certificateReady) {
         this.linkCertificate = ownDevice.certificate;
         this.deviceLink.certificateReady = true;
-        this.deviceLink.message = "Das Bestandsgerät hat das Zertifikat ausgestellt. Prüfe und bestätige die Übernahme.";
+        this.deviceLink.message = "Zertifikat erhalten. Gerät wird aktiviert…";
         this.emitDeviceLink();
+        this.completeDeviceLink().catch((error: unknown) => {
+          this.emitError(`Geräteaktivierung fehlgeschlagen: ${errorMessage(error)}`);
+        });
       }
     }
     this.emitLinkRequests();
@@ -1127,9 +1126,12 @@ export class XmppService {
         deviceId: pending.device_id,
         code: null,
         certificateReady: true,
-        message: "Das Bestandsgerät hat das Zertifikat ausgestellt. Prüfe und bestätige die Übernahme.",
+        message: "Zertifikat erhalten. Gerät wird aktiviert…",
       };
       this.emitDeviceLink();
+      this.completeDeviceLink().catch((error: unknown) => {
+        this.emitError(`Geräteaktivierung fehlgeschlagen: ${errorMessage(error)}`);
+      });
       return;
     }
     if (!pending || !ownDevice || ownDevice.status !== "pending") {
