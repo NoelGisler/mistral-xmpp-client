@@ -791,25 +791,15 @@ button:hover:not(:disabled) {
   letter-spacing: 4px;
 }
 
-.reset-panel {
-  margin-top: 18px;
-  padding-top: 12px;
-  border-top: 1px solid #1e293b;
-  color: #94a3b8;
-  font-size: 12px;
-}
-
-.reset-panel summary {
+.advanced-settings summary {
   color: #cbd5e1;
   cursor: pointer;
+  user-select: none;
 }
 
-.danger-button {
-  background: #991b1b;
-}
-
-.danger-button:hover:not(:disabled) {
-  background: #b91c1c;
+.advanced-settings[open] {
+  display: grid;
+  gap: 14px;
 }
 
 .settings-backdrop {
