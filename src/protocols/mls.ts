@@ -17,8 +17,13 @@ export const MLS_CONTROL_ELEMENTS = [
   "device",
   "register",
   "registered",
+  "reset-identity",
   "confirm",
   "reveal",
+  "approve",
+  "remove-device",
+  "recovery",
+  "identity-secret",
   "publish",
   "supply",
   "claim",
@@ -87,15 +92,19 @@ export function buildDevicesRequest(deviceId?: string): Element {
   });
 }
 
-export function buildRegister(identity: {
-  device_id: string;
-  identity_public_key: string;
-  certificate: string;
-}, name = "Tauri"): Element {
+function buildIdentityRegistration(
+  elementName: "register" | "reset-identity",
+  identity: {
+    device_id: string;
+    identity_public_key: string;
+    certificate: string;
+  },
+  name: string,
+): Element {
   if (!identity.device_id || !identity.identity_public_key || !identity.certificate) {
     throw new Error("MLS-Registrierung ist unvollständig.");
   }
-  return xml("register", {
+  return xml(elementName, {
     xmlns: MLS_NAMESPACE,
     device: identity.device_id,
     name,
@@ -103,9 +112,35 @@ export function buildRegister(identity: {
   }, xml("certificate", {}, identity.certificate));
 }
 
+export function buildRegister(identity: {
+  device_id: string;
+  identity_public_key: string;
+  certificate: string;
+}, name = "Tauri"): Element {
+  return buildIdentityRegistration("register", identity, name);
+}
+
+export function buildResetIdentity(identity: {
+  device_id: string;
+  identity_public_key: string;
+  certificate: string;
+}, name = "Tauri"): Element {
+  return buildIdentityRegistration("reset-identity", identity, name);
+}
+
+export interface MlsDeviceListEntry {
+  id: string;
+  status: string | null;
+  name?: string;
+  certificate?: string;
+  signatureKey?: string;
+  signatureScheme?: string;
+  commitment?: string;
+}
+
 export function parseDeviceList(stanza: Element): {
   identityKey: string | null;
-  devices: { id: string; status: string | null; name?: string }[];
+  devices: MlsDeviceListEntry[];
 } {
   const list = mlsChild(stanza, "devices") ??
     (stanza.getName() === "devices" && stanza.getNS() === MLS_NAMESPACE ? stanza : null);
@@ -115,9 +150,62 @@ export function parseDeviceList(stanza: Element): {
     devices: list.getChildren("device", MLS_NAMESPACE).map((device) => {
       const id = device.attrs.id;
       if (!id) throw new Error("MLS-Geräteliste enthält ein Gerät ohne ID.");
-      return { id, status: device.attrs.status ?? null, name: device.attrs.name };
+      const certificate = device.getChild("certificate", MLS_NAMESPACE)?.getText().trim() || undefined;
+      const signature = device.getChild("signature-key", MLS_NAMESPACE);
+      const signatureKey = signature?.getText().trim() || undefined;
+      const commitment = device.getChild("commitment", MLS_NAMESPACE)?.getText().trim() || undefined;
+      return {
+        id,
+        status: device.attrs.status ?? null,
+        name: device.attrs.name,
+        ...(certificate ? { certificate } : {}),
+        ...(signatureKey ? {
+          signatureKey,
+          signatureScheme: signature?.attrs.scheme,
+        } : {}),
+        ...(commitment ? { commitment } : {}),
+      };
     }),
   };
+}
+
+export function buildLinkRegister(pending: {
+  device_id: string;
+  signature_public_key: string;
+  commitment: string;
+}, name = "Tauri"): Element {
+  return xml("register", {
+    xmlns: MLS_NAMESPACE,
+    device: pending.device_id,
+    name,
+  },
+    xml("signature-key", { scheme: "0x0807" }, pending.signature_public_key),
+    xml("commitment", {}, pending.commitment),
+  );
+}
+
+export function buildConfirm(deviceId: string, identityKey: string, nonce: string): Element {
+  return xml("confirm", {
+    xmlns: MLS_NAMESPACE,
+    device: deviceId,
+    "identity-key": identityKey,
+    nonce,
+  });
+}
+
+export function buildReveal(deviceId: string, nonce: string): Element {
+  return xml("reveal", { xmlns: MLS_NAMESPACE, device: deviceId, nonce });
+}
+
+export function buildApprove(deviceId: string, certificate: string): Element {
+  return xml("approve", {
+    xmlns: MLS_NAMESPACE,
+    device: deviceId,
+  }, xml("certificate", {}, certificate));
+}
+
+export function buildRemoveDevice(deviceId: string): Element {
+  return xml("remove-device", { xmlns: MLS_NAMESPACE, device: deviceId });
 }
 
 export function buildPublish(

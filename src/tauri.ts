@@ -26,6 +26,14 @@ export interface DeviceIdentity {
   certificate: string;
 }
 
+export interface PendingLinkData {
+  account: string;
+  device_id: string;
+  signature_public_key: string;
+  commitment: string;
+  created_at: number;
+}
+
 export interface KeyPackageData {
   message: string;
   hash_ref: string;
@@ -93,6 +101,22 @@ export const native = {
   directTlsClose: (id: number) => nativeInvoke<void>("direct_tls_close", { id }),
   mlsIdentity: (account: string) => nativeInvoke<DeviceIdentity | null>("mls_identity", { account }),
   mlsInitialize: (account: string) => nativeInvoke<DeviceIdentity>("mls_initialize", { account }),
+  mlsBeginLink: (account: string) => nativeInvoke<PendingLinkData>("mls_begin_link", { account }),
+  mlsPendingLink: (account: string) => nativeInvoke<PendingLinkData | null>("mls_pending_link", { account }),
+  mlsRevealLink: (account: string) => nativeInvoke<string>("mls_reveal_link", { account }),
+  mlsLinkNumber: (account: string, identityKey: string, existingNonce: string) =>
+    nativeInvoke<string>("mls_link_number", { account, identityKey, existingNonce }),
+  mlsCompleteLink: (account: string, certificate: string, expectedIdentityKey: string) =>
+    nativeInvoke<DeviceIdentity>("mls_complete_link", { account, certificate, expectedIdentityKey }),
+  mlsBeginApproval: (account: string, deviceId: string, signatureKey: string, signatureScheme: string, commitment: string) =>
+    nativeInvoke<string>("mls_begin_approval", { account, deviceId, signatureKey, signatureScheme, commitment }),
+  mlsApproveLink: (account: string, deviceId: string, newNonce: string, enteredCode: string) =>
+    nativeInvoke<string>("mls_approve_link", { account, deviceId, newNonce, enteredCode }),
+  mlsPrepareReset: (account: string) => nativeInvoke<DeviceIdentity>("mls_prepare_reset", { account }),
+  mlsPendingReset: (account: string) => nativeInvoke<DeviceIdentity | null>("mls_pending_reset", { account }),
+  mlsCommitReset: (account: string, expectedIdentityKey?: string) =>
+    nativeInvoke<DeviceIdentity>("mls_commit_reset", { account, expectedIdentityKey: expectedIdentityKey ?? null }),
+  mlsAbortReset: (account: string) => nativeInvoke<boolean>("mls_abort_reset", { account }),
   mlsKeyPackage: (account: string, lastResort = false) =>
     nativeInvoke<KeyPackageData>("mls_generate_key_package", { account, lastResort }),
   mlsCreateGroup: (account: string, conversationJid: string, groupId: string, extensions: string, directPeer: string | null) =>

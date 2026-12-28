@@ -1,0 +1,319 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import xml from "@xmpp/xml";
+import { XmppService } from "../.test-dist/xmpp-service.js";
+
+const account = "alice@a.example";
+const ownJid = "alice@a.example/phone";
+const identity = {
+  account,
+  device_id: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+  identity_public_key: "aWRlbnRpdHk=",
+  signature_public_key: "c2lnbmF0dXJl",
+  certificate: "Y2VydGlmaWNhdGU=",
+};
+const pending = {
+  account,
+  device_id: "b2c3d4e5f60718293a4b5c6d7e8f90a1",
+  signature_public_key: "c2lnbmF0dXJlLW5ldQ==",
+  commitment: "Y29tbWl0bWVudA==",
+  created_at: 1,
+};
+
+function nativeMock(handler) {
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      invoke: async (command, args) => {
+        if (command === "logging_write") return null;
+        return handler(command, args);
+      },
+    },
+  };
+}
+
+function serviceWith(xmpp) {
+  const service = new XmppService();
+  service.account = account;
+  service.ownJid = ownJid;
+  service.xmpp = xmpp;
+  return service;
+}
+
+function result() {
+  return xml("iq", { type: "result" });
+}
+
+test("Neues Gerät reveals, zeigt den Code und bestätigt das Zertifikat ausdrücklich", async () => {
+  const order = [];
+  nativeMock(async (command, args) => {
+    order.push(`native:${command}`);
+    if (command === "mls_identity") return null;
+    if (command === "mls_reveal_link") return "bmV3LW5vbmNl";
+    if (command === "mls_link_number") {
+      assert.equal(args.existingNonce, "ZXhpc3Rpbmctbm9uY2U=");
+      return "827876";
+    }
+    if (command === "mls_complete_link") {
+      assert.equal(args.certificate, "Y2VydA==");
+      assert.equal(args.expectedIdentityKey, identity.identity_public_key);
+      return identity;
+    }
+    throw new Error(`Unerwarteter Befehl ${command}`);
+  });
+  const xmpp = {
+    iqCaller: {
+      request: async (iq) => {
+        const child = iq.getChildElements()[0];
+        order.push(child.getName());
+        return result();
+      },
+    },
+  };
+  const service = serviceWith(xmpp);
+  service.deviceLink = {
+    deviceId: pending.device_id,
+    code: null,
+    certificateReady: false,
+    message: "waiting",
+  };
+  service.linkIdentityKey = identity.identity_public_key;
+  service.completeConnectedSession = async () => ({ jid: ownJid, status: "connected" });
+  try {
+    await service.handleLinkConfirm(xmpp, xml("confirm", {
+      xmlns: "urn:xmpp:mls:0",
+      device: pending.device_id,
+      "identity-key": identity.identity_public_key,
+      nonce: "ZXhpc3Rpbmctbm9uY2U=",
+    }));
+    assert.equal(service.deviceLinkState.code, "827 876");
+    assert.deepEqual(order, [
+      "native:mls_reveal_link",
+      "reveal",
+      "native:mls_link_number",
+    ]);
+
+    await service.handleDeviceListNotification(xml("message", {
+      type: "headline",
+      from: account,
+      to: ownJid,
+    }, xml("devices", {
+      xmlns: "urn:xmpp:mls:0",
+      "identity-key": identity.identity_public_key,
+    }, xml("device", {
+      id: pending.device_id,
+      status: "active",
+    }, xml("certificate", {}, "Y2VydA==")))));
+    assert.equal(service.deviceLinkState.certificateReady, true);
+    assert.deepEqual(await service.completeDeviceLink(), { jid: ownJid, status: "connected" });
+    assert.equal(service.deviceLinkState, null);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test("Bestandsgerät bestätigt erst nach Reveal und eingegebenem Code", async () => {
+  const order = [];
+  nativeMock(async (command, args) => {
+    order.push(`native:${command}`);
+    if (command === "mls_identity") return identity;
+    if (command === "mls_begin_approval") {
+      assert.equal(args.signatureScheme, "0x0807");
+      return "ZXhpc3Rpbmctbm9uY2U=";
+    }
+    if (command === "mls_approve_link") {
+      assert.equal(args.enteredCode, "827876");
+      return "Y2VydA==";
+    }
+    throw new Error(`Unerwarteter Befehl ${command}`);
+  });
+  const xmpp = {
+    iqCaller: {
+      request: async (iq) => {
+        order.push(iq.getChildElements()[0].getName());
+        return result();
+      },
+    },
+  };
+  const service = serviceWith(xmpp);
+  service.linkRequests.set(pending.device_id, {
+    deviceId: pending.device_id,
+    stage: "pending",
+    signatureKey: pending.signature_public_key,
+    signatureScheme: "0x0807",
+    commitment: pending.commitment,
+  });
+  try {
+    await service.beginDeviceApproval(pending.device_id);
+    assert.equal(service.deviceLinkRequests[0].stage, "confirm-sent");
+    service.handleLinkReveal(xml("reveal", {
+      xmlns: "urn:xmpp:mls:0",
+      device: pending.device_id,
+      nonce: "bmV3LW5vbmNl",
+    }));
+    assert.equal(service.deviceLinkRequests[0].stage, "code-required");
+    await service.approveDevice(pending.device_id, "827876");
+    assert.equal(service.deviceLinkRequests.length, 0);
+    assert.deepEqual(order, [
+      "native:mls_identity",
+      "native:mls_begin_approval",
+      "confirm",
+      "native:mls_approve_link",
+      "approve",
+    ]);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test("Falscher Code entfernt die pending Registrierung", async () => {
+  nativeMock(async (command) => {
+    if (command === "mls_approve_link") throw new Error("link code mismatch; pending device must be removed");
+    throw new Error(`Unerwarteter Befehl ${command}`);
+  });
+  const sent = [];
+  const xmpp = {
+    iqCaller: {
+      request: async (iq) => {
+        sent.push(iq.getChildElements()[0].getName());
+        return result();
+      },
+    },
+  };
+  const service = serviceWith(xmpp);
+  service.linkRequests.set(pending.device_id, {
+    deviceId: pending.device_id,
+    stage: "code-required",
+    newNonce: "bmV3LW5vbmNl",
+  });
+  try {
+    await assert.rejects(service.approveDevice(pending.device_id, "000000"), /link code mismatch/);
+    assert.deepEqual(sent, ["remove-device"]);
+    assert.equal(service.deviceLinkRequests.length, 0);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test("Reset committed erst nach aktivem registered-Result", async () => {
+  let committed = false;
+  nativeMock(async (command, args) => {
+    if (command === "mls_prepare_reset") return identity;
+    if (command === "mls_commit_reset") {
+      assert.equal(args.expectedIdentityKey, identity.identity_public_key);
+      committed = true;
+      return identity;
+    }
+    throw new Error(`Unerwarteter Befehl ${command}`);
+  });
+  const xmpp = {
+    iqCaller: {
+      request: async (iq) => {
+        const child = iq.getChildElements()[0];
+        assert.equal(child.getName(), "reset-identity");
+        return xml("iq", { type: "result" },
+          xml("registered", { xmlns: "urn:xmpp:mls:0", status: "active" }));
+      },
+    },
+  };
+  const service = serviceWith(xmpp);
+  try {
+    await service.resetMlsIdentity(xmpp);
+    assert.equal(committed, true);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test("Fehlgeschlagener Reset bricht das Staging ab", async () => {
+  let aborted = false;
+  nativeMock(async (command) => {
+    if (command === "mls_prepare_reset") return identity;
+    if (command === "mls_abort_reset") {
+      aborted = true;
+      return true;
+    }
+    throw new Error(`Unerwarteter Befehl ${command}`);
+  });
+  const xmpp = {
+    iqCaller: {
+      request: async () => { throw new Error("forbidden"); },
+    },
+  };
+  const service = serviceWith(xmpp);
+  try {
+    await assert.rejects(service.resetMlsIdentity(xmpp), /forbidden/);
+    assert.equal(aborted, true);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test("Reset benötigt die ausdrückliche RESET-Bestätigung", async () => {
+  const service = new XmppService();
+  await assert.rejects(service.connect({
+    jid: account,
+    password: "test",
+    resetIdentity: true,
+    resetConfirmation: "nicht RESET",
+  }), /RESET/);
+});
+
+test("Ein serverseitig bestätigter staged Reset wird ohne Altidentität abgeschlossen", async () => {
+  let identityReads = 0;
+  nativeMock(async (command, args) => {
+    if (command === "mls_identity") {
+      identityReads += 1;
+      return identityReads === 1 ? null : identity;
+    }
+    if (command === "mls_pending_reset") return identity;
+    if (command === "mls_commit_reset") {
+      assert.equal(args.expectedIdentityKey, identity.identity_public_key);
+      return identity;
+    }
+    throw new Error(`Unerwarteter Befehl ${command}`);
+  });
+  let deviceRequests = 0;
+  const xmpp = {
+    iqCaller: {
+      request: async () => {
+        deviceRequests += 1;
+        return xml("iq", { type: "result" }, xml("devices", {
+          xmlns: "urn:xmpp:mls:0",
+          "identity-key": identity.identity_public_key,
+        }, ...(deviceRequests === 1 ? [] : [xml("device", {
+          id: identity.device_id,
+          status: "active",
+        })])));
+      },
+    },
+  };
+  const service = serviceWith(xmpp);
+  try {
+    assert.deepEqual(await service.initializeMlsDevice(xmpp), { status: "ready", replace: false });
+    assert.equal(deviceRequests, 2);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test("Fremde und weitergeleitete Device-Headlines werden ignoriert", async () => {
+  const service = serviceWith({});
+  const confirm = xml("confirm", {
+    xmlns: "urn:xmpp:mls:0",
+    device: pending.device_id,
+    "identity-key": identity.identity_public_key,
+    nonce: "bm9uY2U=",
+  });
+  const foreign = xml("message", {
+    type: "headline",
+    from: "bob@b.example",
+    to: ownJid,
+  }, confirm);
+  const forwarded = xml("message", {
+    type: "headline",
+    from: account,
+    to: ownJid,
+  }, xml("forwarded", { xmlns: "urn:xmpp:forward:0" }, confirm));
+  assert.equal(await service.handleDeviceLinkStanza({}, foreign), false);
+  assert.equal(await service.handleDeviceLinkStanza({}, forwarded), false);
+});

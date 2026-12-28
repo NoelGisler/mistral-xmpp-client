@@ -698,6 +698,66 @@ button:hover:not(:disabled) {
   grid-column: 1 / -1;
 }
 
+.button-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0;
+}
+
+.linking-code-row {
+  margin: 18px 0;
+}
+
+.linking-code {
+  display: inline-block;
+  margin-left: 8px;
+  color: #a5f3fc;
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: 4px;
+}
+
+.reset-panel {
+  margin-top: 18px;
+  padding-top: 12px;
+  border-top: 1px solid #1e293b;
+  color: #94a3b8;
+  font-size: 12px;
+}
+
+.reset-panel summary {
+  color: #cbd5e1;
+  cursor: pointer;
+}
+
+.danger-button {
+  background: #991b1b;
+}
+
+.danger-button:hover:not(:disabled) {
+  background: #b91c1c;
+}
+
+.link-requests {
+  margin: 10px;
+  padding: 12px;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  background: #0f172a;
+}
+
+.link-request {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid #1e293b;
+}
+
+.link-request h3,
+.link-request p {
+  margin: 4px 0;
+}
+
 .log-panel {
   margin: 10px;
   color: #94a3b8;

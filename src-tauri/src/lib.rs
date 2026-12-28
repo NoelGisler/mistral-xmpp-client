@@ -9,7 +9,8 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use tauri::Manager;
 use xmpp_core::{
     autodetect, CommitData, DetectedConnection, DeviceIdentity, DirectTlsManager,
-    DirectTlsReadResult, GroupData, IdentityStore, KeyPackageData, MlsEngine, ProcessedData,
+    DirectTlsReadResult, GroupData, IdentityStore, KeyPackageData, MlsEngine, PendingLinkData,
+    ProcessedData,
 };
 
 struct AppState {
@@ -50,6 +51,17 @@ pub fn run() {
             direct_tls_close,
             mls_identity,
             mls_initialize,
+            mls_begin_link,
+            mls_pending_link,
+            mls_reveal_link,
+            mls_link_number,
+            mls_complete_link,
+            mls_begin_approval,
+            mls_approve_link,
+            mls_prepare_reset,
+            mls_pending_reset,
+            mls_commit_reset,
+            mls_abort_reset,
             mls_generate_key_package,
             mls_create_group,
             mls_join_welcome,
@@ -171,6 +183,123 @@ fn mls_initialize(
         }
         mls.create_identity(&account, now_seconds())
     })
+}
+
+#[tauri::command]
+fn mls_begin_link(
+    state: tauri::State<'_, AppState>,
+    account: String,
+) -> Result<PendingLinkData, String> {
+    with_mls(&state, |mls| mls.identities().begin_link(&account))
+}
+
+#[tauri::command]
+fn mls_pending_link(
+    state: tauri::State<'_, AppState>,
+    account: String,
+) -> Result<Option<PendingLinkData>, String> {
+    with_mls(&state, |mls| mls.identities().pending_link(&account))
+}
+
+#[tauri::command]
+fn mls_reveal_link(state: tauri::State<'_, AppState>, account: String) -> Result<String, String> {
+    with_mls(&state, |mls| mls.identities().reveal_link_nonce(&account))
+}
+
+#[tauri::command]
+fn mls_link_number(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    identity_key: String,
+    existing_nonce: String,
+) -> Result<String, String> {
+    with_mls(&state, |mls| {
+        mls.identities()
+            .pending_link_number(&account, &identity_key, &existing_nonce)
+    })
+}
+
+#[tauri::command]
+fn mls_complete_link(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    certificate: String,
+    expected_identity_key: String,
+) -> Result<DeviceIdentity, String> {
+    with_mls(&state, |mls| {
+        mls.identities()
+            .complete_link(&account, &certificate, &expected_identity_key)
+    })
+}
+
+#[tauri::command]
+fn mls_begin_approval(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    device_id: String,
+    signature_key: String,
+    signature_scheme: String,
+    commitment: String,
+) -> Result<String, String> {
+    with_mls(&state, |mls| {
+        mls.identities().begin_link_approval(
+            &account,
+            &device_id,
+            &signature_key,
+            &signature_scheme,
+            &commitment,
+        )
+    })
+}
+
+#[tauri::command]
+fn mls_approve_link(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    device_id: String,
+    new_nonce: String,
+    entered_code: String,
+) -> Result<String, String> {
+    with_mls(&state, |mls| {
+        mls.identities()
+            .approve_link(&account, &device_id, &new_nonce, &entered_code)
+    })
+}
+
+#[tauri::command]
+fn mls_prepare_reset(
+    state: tauri::State<'_, AppState>,
+    account: String,
+) -> Result<DeviceIdentity, String> {
+    with_mls(&state, |mls| {
+        mls.prepare_identity_reset(&account, now_seconds())
+    })
+}
+
+#[tauri::command]
+fn mls_pending_reset(
+    state: tauri::State<'_, AppState>,
+    account: String,
+) -> Result<Option<DeviceIdentity>, String> {
+    with_mls(&state, |mls| {
+        mls.identities().pending_identity_reset(&account)
+    })
+}
+
+#[tauri::command]
+fn mls_commit_reset(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    expected_identity_key: Option<String>,
+) -> Result<DeviceIdentity, String> {
+    with_mls(&state, |mls| {
+        mls.commit_identity_reset(&account, expected_identity_key.as_deref())
+    })
+}
+
+#[tauri::command]
+fn mls_abort_reset(state: tauri::State<'_, AppState>, account: String) -> Result<bool, String> {
+    with_mls(&state, |mls| mls.abort_identity_reset(&account))
 }
 
 #[tauri::command]
