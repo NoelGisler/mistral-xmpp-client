@@ -331,6 +331,55 @@ test("Ein neues Topic und seine Antwort bilden eine verifizierte Record-Chain", 
   }
 });
 
+test("Reseal und Supply senden die neuen XEP-0.0.9-Anfragen", async () => {
+  const alice = await generateMailIdentity("alice@a.example");
+  const erin = await generateMailIdentity("erin@e.example");
+  const requests = [];
+  const service = new MailService({
+    account: () => "alice@a.example",
+    ownJid: () => "alice@a.example/phone",
+    emitMessage: () => undefined,
+    emitError: (error) => { throw new Error(error); },
+    iq: async (type, child, to) => {
+      requests.push({ type, child, to });
+      return xml("iq", { type: "result" });
+    },
+  });
+  service.identity = alice;
+  cacheCertificate(service, "erin@e.example", erin.publicKey);
+
+  const sessionKey = encodeBase64(new Uint8Array(32).fill(7));
+  const recordBytes = new TextEncoder().encode("<record/>");
+  service.processed.set(vector.expectedEntryId, {
+    entry: {
+      record: { id: vector.expectedEntryId, topic, bytes: recordBytes },
+      data: vector.data,
+    },
+    gap: false,
+    sessionKey,
+  });
+
+  await service.resealKeys(topic, "erin@e.example", [vector.expectedEntryId]);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].child.getName(), "reseal");
+  assert.equal(requests[0].child.attrs.jid, "erin@e.example");
+  assert.equal(requests[0].to, topic);
+  const key = requests[0].child.getChild("key", MAIL_NAMESPACE);
+  assert.equal(key.attrs.entry, vector.expectedEntryId);
+  assert.ok(key.getText().length > 0);
+
+  await service.supplyEntries(topic, [vector.expectedEntryId]);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].child.getName(), "supply");
+  assert.equal(requests[1].to, topic);
+  const entry = requests[1].child.getChild("entry", MAIL_NAMESPACE);
+  assert.ok(entry.getChild("record", MAIL_NAMESPACE));
+  assert.ok(entry.getChild("data", MAIL_NAMESPACE));
+
+  await assert.rejects(service.resealKeys(topic, "erin@e.example", ["unbekannt"]), /Keine lokalen/);
+  await assert.rejects(service.supplyEntries(topic, ["unbekannt"]), /Keine lokalen/);
+});
+
 function openpgpConfig() {
   return {
     v6Keys: true,

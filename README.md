@@ -53,7 +53,10 @@ Ein plattformübergreifender XMPP-Client mit **Tauri 2**, **TypeScript**, **Open
 - Signierter `<content/>` und signierter/verschlüsselter äußerer `<letter/>`; Signatur-, Absender-, Topic-, Empfänger- und Änderungsprüfung.
 - Topic-Adressen mit 20 zufälligen Zeichen aus `a`–`z` und `0`–`9`; Side-Thread-IDs mit 16 hexadezimalen Zeichen.
 - Detached Service-Signaturen über die exakten Record-Bytes, Entry-ID als SHA-256 des Records, `previous`-Hash-Chain, Nummern und Zeiten sowie Member-/Owner-Übergänge für die implementierten Änderungen.
-- `<post/>`/`<posted/>`, Mailbox mit opaken Cursorn, `complete`/`gap`, History-Anfragen, entschlüsselte Letters und Entry-Hash-Receipts (`delivered`/`read`, keine numerischen Gruppenpositionen). Receipts werden nur für geöffnete, lückenlose und nicht als Stranger eingestufte Topics gesendet.
+- `<post/>`/`<posted/>` (mit `side`-Attribut für Side Threads), Mailbox mit opaken Cursorn, `complete`/`gap`, History-Anfragen, entschlüsselte Letters und Entry-Hash-Receipts (`delivered`/`read`, keine numerischen Gruppenpositionen). Receipts werden nur für geöffnete, lückenlose und nicht als Stranger eingestufte Topics gesendet.
+- Mehrere `<add/>`-Änderungen in einem Letter/Record (XEP 0.0.9), `history='all'` und `history='none'`.
+- **Reseal** (§9.7): Übergabe von Key Packets für frühere Letters an neue Mitglieder (`resealKeys`), inklusive neuer PKESK-Packets für bestehende Session Keys (`resealSessionKey`).
+- **Supply** (§9.8): Nachliefern fehlender Letters an den Topic-Server (`supplyEntries`) sowie Auswertung von `<history-missing/>`-Fehlern.
 - Reactions werden am Ziel-Letter angezeigt und nicht als eigene ungelesene Letters gezählt. Korrekturen werden als bearbeitet markiert; Side Letters erhalten eine eigene, dauerhaft gekennzeichnete Ansicht.
 - Recovery-Codes mit 160 Zufallsbits, Base32-Format, HKDF-Code-ID und Bestätigung neu erzeugter Codes vor der Registrierung. Mail-Backups enthalten binäre Transferable Secret Keys und werden mit dem Code als OpenPGP-Passwort verschlüsselt.
 - Native Speicherung pro Account für Mail-Key, Recovery-Code und Mailbox-Cursor in der vorhandenen SQLite-App-Datenbank.

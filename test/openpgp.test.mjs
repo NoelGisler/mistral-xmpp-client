@@ -10,6 +10,7 @@ import {
   importMailIdentity,
   mailCertificate,
   openMailLetter,
+  resealSessionKey,
   sealMailLetter,
   signMailXml,
   verifyDetachedMailSignature,
@@ -155,6 +156,46 @@ test("Der veröffentlichte Mail-Topics-Vektor verifiziert Backup, Record, Entry-
   );
   const content = parseXmlElement(contentXml);
   assert.match(content.getChildText("text", "urn:xmpp:mail-topics:0"), /^Who is in for a week at the cabin\?/);
+});
+
+test("Reseal erstellt ein neues Key Packet für einen bestehenden Session Key", async () => {
+  const carol = await generateMailIdentity("carol@c.example", date);
+  const contentXml = `<content xmlns="urn:xmpp:mail-topics:0" from="alice@a.example" sent="${date.toISOString()}"><text>Hello</text></content>`;
+  const signedContent = await signMailXml(contentXml, alice, date);
+  const letterXml = `<letter xmlns="urn:xmpp:mail-topics:0" topic="q7m2x9k4t8v3w6z1c5b0@mail.a.example" sent="${date.toISOString()}"><subject>Cabin</subject><to jid="alice@a.example"/><to jid="bob@b.example"/><content>${signedContent}</content></letter>`;
+  const sealed = await sealMailLetter({
+    letterXml,
+    identity: alice,
+    recipients: new Map([
+      ["alice@a.example", alice.publicKey],
+      ["bob@b.example", bob.publicKey],
+    ]),
+    date,
+  });
+
+  const resealed = await resealSessionKey({
+    sessionKey: sealed.sessionKey,
+    certificate: carol.publicKey,
+    date,
+  });
+
+  const carolIdentity = await importMailIdentity(carol.privateKeyArmored, "carol@c.example");
+  const opened = await openMailLetter({
+    keyPackets: [resealed],
+    data: sealed.data,
+    keyHash: sealed.keyHash,
+    size: sealed.size,
+    sha256: sealed.sha256,
+    identity: carolIdentity,
+    authorCertificate: alice.publicKey,
+  });
+  assert.equal(opened.xml, letterXml);
+  assert.equal(encodeBase64(opened.sessionKey), sealed.sessionKey);
+
+  await assert.rejects(resealSessionKey({
+    sessionKey: "a3Vpeg==",
+    certificate: carol.publicKey,
+  }), /32 Bytes/);
 });
 
 function compressionConfig() {

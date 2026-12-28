@@ -9,7 +9,10 @@ import {
   buildMailPosition,
   buildMailboxRequest,
   buildPost,
+  buildResealRequest,
+  buildSupplyRequest,
   MAIL_NAMESPACE,
+  parseHistoryMissing,
   parseLetter,
   parseMailbox,
   parseMailEntry,
@@ -187,4 +190,121 @@ test("Mailbox-Cursor, Gaps, History und Entry-Hash-Positionen bleiben typgetrenn
   assert.equal(position.attrs.delivered, vector.expectedEntryId);
   assert.equal(position.attrs.read, vector.expectedEntryId);
   assert.throws(() => buildMailPosition("1454"), /Entry-IDs|Base64/);
+});
+
+test("Posts unterstützen das side-Attribut für Side Threads", () => {
+  const side = randomSideId();
+  const post = buildPost({
+    change: xml("start", { xmlns: MAIL_NAMESPACE }),
+    recipients: ["alice@a.example", "bob@b.example"],
+    keyPackets: new Map([
+      ["alice@a.example", "YQ=="],
+      ["bob@b.example", "Yg=="],
+    ]),
+    data: "ZGF0YQ==",
+    keyHash: vector.expectedEntryId,
+    size: 4,
+    sha256: vector.expectedEntryId,
+    side,
+  });
+  assert.equal(post.attrs.side, side);
+  assert.throws(() => buildPost({
+    recipients: ["alice@a.example"],
+    keyPackets: new Map([["alice@a.example", "YQ=="]]),
+    data: "ZGF0YQ==",
+    keyHash: vector.expectedEntryId,
+    size: 4,
+    sha256: vector.expectedEntryId,
+    side: "nicht-hex",
+  }), /Side-Thread-ID/);
+});
+
+test("Reseal-Requests enthalten bis zu 100 Key Packets mit Entry-IDs", () => {
+  const reseal = buildResealRequest({
+    jid: "erin@e.example",
+    keys: [
+      { entry: vector.expectedEntryId, packet: "YQ==" },
+      { entry: vector.expectedEntryId, packet: "Yg==" },
+    ],
+  });
+  assert.equal(reseal.getName(), "reseal");
+  assert.equal(reseal.attrs.jid, "erin@e.example");
+  assert.equal(reseal.getChildren("key", MAIL_NAMESPACE).length, 2);
+  assert.equal(reseal.getChildren("key", MAIL_NAMESPACE)[0].attrs.entry, vector.expectedEntryId);
+
+  const side = randomSideId();
+  const sideReseal = buildResealRequest({
+    jid: "erin@e.example",
+    keys: [{ entry: vector.expectedEntryId, packet: "YQ==" }],
+    side,
+  });
+  assert.equal(sideReseal.attrs.side, side);
+
+  assert.throws(() => buildResealRequest({ jid: "erin@e.example", keys: [] }), /1 und 100/);
+  assert.throws(() => buildResealRequest({
+    jid: "erin@e.example",
+    keys: Array.from({ length: 101 }, () => ({ entry: vector.expectedEntryId, packet: "YQ==" })),
+  }), /1 und 100/);
+  assert.throws(() => buildResealRequest({
+    jid: "erin@e.example",
+    keys: [{ entry: "kurz", packet: "YQ==" }],
+  }), /Entry-ID/);
+});
+
+test("Supply-Requests verpacken Entries und history-missing listet fehlende IDs", () => {
+  const supply = buildSupplyRequest([
+    xml("entry", { xmlns: MAIL_NAMESPACE },
+      xml("record", {}, vector.record),
+      xml("data", {}, vector.data),
+    ),
+  ]);
+  assert.equal(supply.getName(), "supply");
+  assert.equal(supply.getChildren("entry", MAIL_NAMESPACE).length, 1);
+  assert.throws(() => buildSupplyRequest([]), /ohne Entries/);
+
+  const error = xml("iq", { type: "error" },
+    xml("error", { type: "modify" },
+      xml("conflict", { xmlns: "urn:ietf:params:xml:ns:xmpp-stanzas" }),
+      xml("history-missing", { xmlns: MAIL_NAMESPACE },
+        xml("missing", { entry: vector.expectedEntryId }),
+        xml("missing", { entry: "F28ju/g5y2J8eMOvoJ+i2PuTErewQo+Y/zSZtbeKhMc=" }),
+      ),
+    ),
+  );
+  assert.deepEqual(parseHistoryMissing(error), [
+    vector.expectedEntryId,
+    "F28ju/g5y2J8eMOvoJ+i2PuTErewQo+Y/zSZtbeKhMc=",
+  ]);
+  assert.deepEqual(parseHistoryMissing(xml("iq", { type: "result" })), []);
+});
+
+test("Mehrere Adds in einem Letter und Record werden validiert", () => {
+  const adds = [
+    xml("add", { xmlns: MAIL_NAMESPACE, jid: "erin@e.example", history: "all" }),
+    xml("add", { xmlns: MAIL_NAMESPACE, jid: "frank@f.example", history: "all" }),
+  ];
+  const letter = buildLetter({
+    topic,
+    sent: "2026-01-01T00:00:00.000Z",
+    subject: "Cabin in July",
+    recipients: ["alice@a.example", "bob@b.example", "erin@e.example", "frank@f.example"],
+    content: "c2lnbmVk",
+    change: adds,
+  });
+  const parsed = parseLetter(letter.toString());
+  assert.equal(parsed.changes.length, 2);
+  assert.equal(parsed.changes[0].getName(), "add");
+  assert.equal(parsed.changes[1].attrs.jid, "frank@f.example");
+
+  assert.throws(() => buildLetter({
+    topic,
+    sent: "2026-01-01T00:00:00.000Z",
+    subject: "Cabin in July",
+    recipients: ["alice@a.example", "bob@b.example"],
+    content: "c2lnbmVk",
+    change: [
+      xml("add", { xmlns: MAIL_NAMESPACE, jid: "erin@e.example", history: "all" }),
+      xml("remove", { xmlns: MAIL_NAMESPACE, jid: "bob@b.example" }),
+    ],
+  }), /eine Art/);
 });
