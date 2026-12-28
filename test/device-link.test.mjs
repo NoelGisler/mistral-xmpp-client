@@ -270,7 +270,7 @@ test("Bestandsgerät übernimmt pending Anfragen aus der Login-Geräteliste", as
   }
 });
 
-test("Settings-Pairing als neues Gerät erfordert eine frische Identität", async () => {
+test("Neues Gerät startet ohne Identität und verlangt RESET zum lokalen Löschen", async () => {
   let identityAvailable = false;
   nativeMock(async (command) => {
     if (command === "mls_identity") return identityAvailable ? identity : null;
@@ -283,8 +283,94 @@ test("Settings-Pairing als neues Gerät erfordert eine frische Identität", asyn
     await service.requestNewDevicePairing();
     assert.equal(retries, 1);
     identityAvailable = true;
-    await assert.rejects(service.requestNewDevicePairing(), /frisches Profil/);
+    await assert.rejects(service.requestNewDevicePairing(), /RESET/);
     assert.equal(retries, 1);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test("Lokales Löschen mit RESET entfernt kein Server-Gerät", async () => {
+  const events = [];
+  nativeMock(async (command) => {
+    if (command === "mls_identity") return identity;
+    if (command === "mls_delete_identity") {
+      events.push("delete-local");
+      return true;
+    }
+    throw new Error(`Unerwarteter Befehl ${command}`);
+  });
+  const xmpp = {
+    iqCaller: {
+      request: async () => { throw new Error("Unerwarteter Server-Eingriff"); },
+    },
+  };
+  const service = serviceWith(xmpp);
+  service.retryDeviceLink = async () => { events.push("retry"); };
+  try {
+    await service.requestNewDevicePairing("RESET");
+    assert.deepEqual(events, ["delete-local", "retry"]);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test("Nach dem lokalen Löschen erklärt ein fehlgeschlagener Retry die erneute Anmeldung", async () => {
+  const events = [];
+  nativeMock(async (command) => {
+    if (command === "mls_identity") return identity;
+    if (command === "mls_delete_identity") {
+      events.push("delete-local");
+      return true;
+    }
+    throw new Error(`Unerwarteter Befehl ${command}`);
+  });
+  const xmpp = {
+    iqCaller: {
+      request: async () => { throw new Error("Unerwarteter Server-Eingriff"); },
+    },
+  };
+  const service = serviceWith(xmpp);
+  service.retryDeviceLink = async () => {
+    events.push("retry");
+    throw new Error("forbidden");
+  };
+  try {
+    await assert.rejects(
+      service.requestNewDevicePairing("RESET"),
+      /kein Server-Gerät gelöscht[\s\S]*erneut an[\s\S]*anderes bestehendes Gerät/,
+    );
+    assert.deepEqual(events, ["delete-local", "retry"]);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test("Fehlt das lokale Löschen, bleibt der Pairing-Retry aus", async () => {
+  let serverRequests = 0;
+  nativeMock(async (command) => {
+    if (command === "mls_identity") return identity;
+    if (command === "mls_delete_identity") return false;
+    throw new Error(`Unerwarteter Befehl ${command}`);
+  });
+  const xmpp = {
+    iqCaller: {
+      request: async () => {
+        serverRequests += 1;
+        throw new Error("Unerwarteter Server-Eingriff");
+      },
+    },
+  };
+  const service = serviceWith(xmpp);
+  let retries = 0;
+  service.retryDeviceLink = async () => { retries += 1; };
+  try {
+    await assert.rejects(
+      service.requestNewDevicePairing("RESET"),
+      /lokale MLS-Identität konnte nicht gelöscht/,
+    );
+    assert.equal(serverRequests, 0);
+    assert.equal(retries, 0);
   } finally {
     delete globalThis.window;
   }

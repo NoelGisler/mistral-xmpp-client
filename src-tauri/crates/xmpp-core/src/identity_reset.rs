@@ -195,6 +195,92 @@ impl IdentityStore {
             SignatureScheme::ED25519,
         );
     }
+
+    pub fn delete_orphaned_identity(
+        &self,
+        account: &str,
+        server_identity_key: &str,
+    ) -> Result<bool> {
+        let account = normalize_account(account)?;
+        let Some(identity) = self.load(&account)? else {
+            return Ok(false);
+        };
+        let local_key = BASE64
+            .decode(identity.identity_public_key)
+            .context("invalid local identity key")?;
+        let server_key = BASE64
+            .decode(server_identity_key)
+            .context("invalid server identity key")?;
+        if local_key == server_key {
+            return Ok(false);
+        }
+        for table in [
+            "xmpp_conversations",
+            "xmpp_processed_stanzas",
+            "xmpp_pending_external",
+            "xmpp_mail_state",
+            "xmpp_pending_link",
+            "xmpp_link_approvals",
+            "xmpp_identity_reset",
+        ] {
+            let count: i64 = self.provider.connection().query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE account = ?1"),
+                [&account],
+                |row| row.get(0),
+            )?;
+            if count > 0 {
+                return Ok(false);
+            }
+        }
+        self.delete_identity(&account)
+    }
+
+    pub fn delete_identity(&self, account: &str) -> Result<bool> {
+        let account = normalize_account(account)?;
+        let aborted = self.abort_identity_reset(&account)?;
+        let previous = self
+            .provider
+            .connection()
+            .query_row(
+                "SELECT identity_public, signature_public FROM xmpp_identity WHERE account = ?1",
+                [&account],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()?;
+        let pending_signature = self
+            .provider
+            .connection()
+            .query_row(
+                "SELECT signature_public FROM xmpp_pending_link WHERE account = ?1",
+                [&account],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()?;
+        let Some((identity_public, signature_public)) = previous else {
+            return Ok(aborted);
+        };
+        let transaction = self.provider.connection().unchecked_transaction()?;
+        for table in [
+            "xmpp_identity",
+            "xmpp_conversations",
+            "xmpp_processed_stanzas",
+            "xmpp_pending_external",
+            "xmpp_pending_link",
+            "xmpp_link_approvals",
+        ] {
+            transaction.execute(
+                &format!("DELETE FROM {table} WHERE account = ?1"),
+                [&account],
+            )?;
+        }
+        transaction.commit()?;
+        self.delete_key(&identity_public);
+        self.delete_key(&signature_public);
+        if let Some(public) = pending_signature {
+            self.delete_key(&public);
+        }
+        Ok(true)
+    }
 }
 
 fn staged_public_identity(account: &str, row: &StagedIdentityRow) -> DeviceIdentity {
@@ -272,5 +358,74 @@ mod tests {
             old.device_id
         );
         assert!(store.pending_identity_reset(account).unwrap().is_none());
+    }
+
+    #[test]
+    fn orphan_cleanup_deletes_only_a_mismatched_identity_without_data() {
+        let store = IdentityStore::in_memory().unwrap();
+        let other_store = IdentityStore::in_memory().unwrap();
+        let account = "alice@a.example";
+        let old = store.create_first_device(account, now_seconds()).unwrap();
+        let other = other_store
+            .create_first_device(account, now_seconds())
+            .unwrap();
+
+        assert!(!store
+            .delete_orphaned_identity(account, &old.identity_public_key)
+            .unwrap());
+        assert!(store
+            .delete_orphaned_identity(account, &other.identity_public_key)
+            .unwrap());
+        assert!(store.load(account).unwrap().is_none());
+        assert!(!store
+            .delete_orphaned_identity(account, &other.identity_public_key)
+            .unwrap());
+    }
+
+    #[test]
+    fn orphan_cleanup_preserves_local_conversations_until_confirmed_delete() {
+        let store = IdentityStore::in_memory().unwrap();
+        let other_store = IdentityStore::in_memory().unwrap();
+        let account = "alice@a.example";
+        let old = store.create_first_device(account, now_seconds()).unwrap();
+        let other = other_store
+            .create_first_device(account, now_seconds())
+            .unwrap();
+        store
+            .save_conversation(account, "bob@b.example", b"group", Some("bob@b.example"))
+            .unwrap();
+
+        assert!(!store
+            .delete_orphaned_identity(account, &other.identity_public_key)
+            .unwrap());
+        assert_eq!(
+            store.load(account).unwrap().unwrap().device_id,
+            old.device_id
+        );
+        assert!(store.delete_identity(account).unwrap());
+        assert!(store.load(account).unwrap().is_none());
+        assert!(store.conversations(account).unwrap().is_empty());
+        assert!(!store.delete_identity(account).unwrap());
+    }
+
+    #[test]
+    fn confirmed_identity_delete_preserves_independent_mail_state() {
+        let store = IdentityStore::in_memory().unwrap();
+        let other_store = IdentityStore::in_memory().unwrap();
+        let account = "alice@a.example";
+        store.create_first_device(account, now_seconds()).unwrap();
+        let other = other_store
+            .create_first_device(account, now_seconds())
+            .unwrap();
+        store.save_mail_key(account, "mail-secret").unwrap();
+
+        assert!(!store
+            .delete_orphaned_identity(account, &other.identity_public_key)
+            .unwrap());
+        assert!(store.delete_identity(account).unwrap());
+        assert_eq!(
+            store.load_mail_key(account).unwrap().as_deref(),
+            Some("mail-secret")
+        );
     }
 }

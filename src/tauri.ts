@@ -117,6 +117,9 @@ export const native = {
   mlsCommitReset: (account: string, expectedIdentityKey?: string) =>
     nativeInvoke<DeviceIdentity>("mls_commit_reset", { account, expectedIdentityKey: expectedIdentityKey ?? null }),
   mlsAbortReset: (account: string) => nativeInvoke<boolean>("mls_abort_reset", { account }),
+  mlsDeleteIdentity: (account: string) => nativeInvoke<boolean>("mls_delete_identity", { account }),
+  mlsDeleteOrphanedIdentity: (account: string, serverIdentityKey: string) =>
+    nativeInvoke<boolean>("mls_delete_orphaned_identity", { account, serverIdentityKey }),
   mlsKeyPackage: (account: string, lastResort = false) =>
     nativeInvoke<KeyPackageData>("mls_generate_key_package", { account, lastResort }),
   mlsCreateGroup: (account: string, conversationJid: string, groupId: string, extensions: string, directPeer: string | null) =>

@@ -142,6 +142,30 @@ impl MlsEngine {
         self.identities.abort_identity_reset(account)
     }
 
+    pub fn delete_identity(&mut self, account: &str) -> Result<bool> {
+        let account = normalize_account(account)?;
+        let deleted = self.identities.delete_identity(&account)?;
+        if deleted {
+            self.clear_account_state(&account);
+        }
+        Ok(deleted)
+    }
+
+    pub fn delete_orphaned_identity(
+        &mut self,
+        account: &str,
+        server_identity_key: &str,
+    ) -> Result<bool> {
+        let account = normalize_account(account)?;
+        let deleted = self
+            .identities
+            .delete_orphaned_identity(&account, server_identity_key)?;
+        if deleted {
+            self.clear_account_state(&account);
+        }
+        Ok(deleted)
+    }
+
     fn clear_account_state(&mut self, account: &str) {
         let group_keys: Vec<(String, String)> = self
             .groups
@@ -1654,5 +1678,31 @@ mod tests {
             assert_eq!(state.members[0].account, account);
             assert_eq!(state.members[0].device_id.len(), 32);
         }
+    }
+
+    #[test]
+    fn identity_delete_clears_engine_state() {
+        let mut engine = new_engine();
+        let account = "alice@a.example";
+        engine.create_identity(account, now_seconds()).unwrap();
+        engine
+            .create_group(
+                account,
+                account,
+                &[9u8; 16],
+                &test_extensions(account, account),
+                Some(account),
+            )
+            .unwrap();
+        assert!(engine.group_state(account, account).is_ok());
+
+        assert!(engine.delete_identity(account).unwrap());
+        assert!(engine.identities().load(account).unwrap().is_none());
+        assert!(engine.group_state(account, account).is_err());
+        assert!(engine
+            .identities()
+            .conversations(account)
+            .unwrap()
+            .is_empty());
     }
 }

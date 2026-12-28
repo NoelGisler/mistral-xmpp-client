@@ -38,10 +38,10 @@ Ein plattformübergreifender XMPP-Client mit **Tauri 2**, **TypeScript**, **Open
 
 ### Geräte verknüpfen oder Identität zurücksetzen
 
-- **Neues Gerät ohne lokale Identität:** Nach dem normalen Login registriert der Client ein pending Gerät. Auf einem bestehenden Gerät erscheint die Anfrage unter **Geräteverknüpfung**. Nach **Verknüpfung starten** zeigt das neue Gerät einen sechsstelligen Code; dieser wird ausschließlich auf dem Bestandsgerät eingegeben. Erst danach signiert das Bestandsgerät das Zertifikat. Das neue Gerät übernimmt das Zertifikat erst nach ausdrücklicher Bestätigung.
+- **Neues Gerät ohne lokale Identität:** Wenn der Server bereits MLS registriert hat, fragt der Login zuerst, ob der Code angezeigt und dieses Gerät gepairt werden soll. Erst nach Bestätigung registriert der Client ein pending Gerät. Auf einem bestehenden Gerät erscheint die Anfrage unter **Geräteverknüpfung**. Nach **Verknüpfung starten** zeigt das neue Gerät einen sechsstelligen Code; dieser wird ausschließlich auf dem Bestandsgerät eingegeben. Erst danach signiert das Bestandsgerät das Zertifikat. Das neue Gerät übernimmt das Zertifikat erst nach ausdrücklicher Bestätigung.
 - **Nonce- und Code-Schutz:** Commitment, Reveal und Codeprüfung laufen nativ in Rust. Nonces sind nur einmal verwendbar, Bestätigungen laufen nach zehn Minuten ab, und ein falscher Code entfernt die pending Registrierung.
 - **Reset bei Verlust:** Der Bereich **Identität verloren? Reset** steht im Login und im Linking-Screen. Er erfordert ein frisches Passwort und die Eingabe von `RESET`. Die neue Identität wird zunächst nur staged gespeichert und ersetzt die lokale Identität erst nach aktivem `<registered/>` auf `<reset-identity/>`. Ein Abbruch lässt die alte Identität unverändert.
-- **Eingeschränkter Login:** Die Login-Option **Bei MLS-/Entschlüsselungsfehlern eingeschränkt anmelden** und die Aktion **Ohne Entschlüsselung fortfahren** im Linking-Screen öffnen die Hauptansicht trotz MLS-Fehlern. Eine dauerhafte Warnung kennzeichnet diesen Modus; MLS-Versand und Read Positions sind deaktiviert, unverschlüsselte Nachrichten werden weiterhin verworfen und unabhängig funktionierende OpenPGP-Mail bleibt nutzbar.
+- **Eingeschränkter Login:** Der Fallback ist immer aktiv und benötigt keinen Login-Haken. MLS-Fehler öffnen die Hauptansicht mit dauerhafter Warnung; MLS-Versand und Read Positions sind deaktiviert, unverschlüsselte Nachrichten werden weiterhin verworfen und unabhängig funktionierende OpenPGP-Mail bleibt nutzbar.
 - QR-Scanning und das optionale Teilen des privaten Identity-Keys über `<identity-secret/>` sind nicht implementiert. Ein nur über numerisches Linking hinzugefügtes Gerät kann daher zunächst keine weiteren Geräte genehmigen.
 
 ### Mail Topics und OpenPGP
@@ -63,7 +63,7 @@ Der veröffentlichte Mail-Topics-Testvektor wird in den Tests vollständig gepr�
 ### Oberfläche
 
 - Responsive Tabs **Chats**, **Spaces** und **Mail** mit getrennten Unterhaltungslisten und Erstellungsformularen.
-- Das **Einstellungsmenü** bündelt Logs und bietet eine ausdrückliche Pairing-Rollenauswahl **Neues Gerät** / **Bestehendes Gerät**: Als neues Gerät Code anfordern/anzeigen und Zertifikat übernehmen; als bestehendes Gerät Anfragen aktualisieren, Verknüpfungen starten und den Code eingeben. Die Neue-Gerät-Rolle erfordert ein frisches Profil und überschreibt keine vorhandene Identität.
+- Das **Einstellungsmenü** bündelt Logs und bietet eine ausdrückliche Pairing-Rollenauswahl **Neues Gerät** / **Bestehendes Gerät**. Beim Login wird bei einer fremden Server-Identität ohne passende lokale Identität direkt das Pairing angeboten. Verwaiste lokale Identitätsreste ohne bisherige Login-Daten werden automatisch gelöscht; vorhandene Conversations, Mail-Daten und andere Nutzdaten verhindern dies. Das Löschen einer vorhandenen lokalen Identität erfordert **RESET** und löscht ausschließlich lokale Daten; dabei wird kein Server-Gerät entfernt.
 - Spaces zeigen ihre Channels mit Namen, Kategorien und Positionen. Eine einzelne Gruppe muss nicht als komplexe Space-Struktur bedient werden.
 - Mail-Threads werden über die stabile **Topic-JID** geführt, nicht über normalisierte Subjects. Ein geänderter Betreff erzeugt keinen neuen Thread.
 - Mail-Text wird vorerst als Text angezeigt. Rohes HTML wird nicht interpretiert und es werden keine Netzwerkbilder oder anderen Remote-Inhalte geladen.
@@ -105,8 +105,8 @@ npm run tauri dev
 
 Aktueller Stand:
 
-- `npm test`: **74 Tests bestanden**, einschließlich Transportauswahl über den echten xmpp.js-Connect-Pfad, SRV-Autodetect, MLS-Geräteregistrierung, Device-Linking, Reset-Abläufen, OpenPGP-Roundtrips, veröffentlichter Mail-Vektoren, Receipt-Regeln, Space-Routing, Replay-Ablehnung und Logging-Schutzregeln.
-- Rust-Core: **18 Tests bestanden** mit echten OpenMLS-Operationen, Zwei-Geräte-Linking, transaktionalem Reset, Mail-State-Persistenz und SRV-Auswahl-/Fallback-Tests.
+- `npm test`: **78 Tests bestanden**, einschließlich Transportauswahl über den echten xmpp.js-Connect-Pfad, SRV-Autodetect, MLS-Geräteregistrierung, Device-Linking, Reset-Abläufen, OpenPGP-Roundtrips, veröffentlichter Mail-Vektoren, Receipt-Regeln, Space-Routing, Replay-Ablehnung und Logging-Schutzregeln.
+- Rust-Core: **22 Tests bestanden** mit echten OpenMLS-Operationen, Zwei-Geräte-Linking, transaktionalem Reset, Mail-State-Persistenz und SRV-Auswahl-/Fallback-Tests.
 - Logging-Modul: **2 Tests bestanden** für bereinigte Einträge und appendierendes Dateilogging.
 - `npm run build`: TypeScript und Vite-Produktionsbuild bestanden.
 

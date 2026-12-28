@@ -106,17 +106,6 @@ label {
   font-weight: 600;
 }
 
-.degraded-option {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-}
-
-.degraded-option input {
-  width: auto;
-  margin-top: 2px;
-}
-
 input,
 select,
 textarea {

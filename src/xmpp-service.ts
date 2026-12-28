@@ -75,7 +75,6 @@ export interface ConnectOptions {
   mailService?: string;
   resetIdentity?: boolean;
   resetConfirmation?: string;
-  allowDegraded?: boolean;
 }
 
 export interface ConnectResult {
@@ -324,7 +323,7 @@ export class XmppService {
         this.connectionStage = "MLS-Gerät initialisieren";
         logLine(`Connect: ${this.connectionStage}`);
       }
-      return this.completeMlsLogin(xmpp, options.allowDegraded === true);
+      return this.completeMlsLogin(xmpp);
     } catch (error) {
       logError(`Connect: ${this.connectionStage} fehlgeschlagen`, error);
       if (this.xmpp === xmpp) this.xmpp = null;
@@ -981,19 +980,17 @@ export class XmppService {
     }
   }
 
-  private async completeMlsLogin(xmpp: XmppClient, allowDegraded: boolean): Promise<ConnectResult> {
+  private async completeMlsLogin(xmpp: XmppClient): Promise<ConnectResult> {
     try {
       const initialization = await this.initializeMlsDevice(xmpp);
       if (initialization.status === "linking") {
-        if (allowDegraded) return this.completeDegradedSession(xmpp);
         this.connectionStage = "MLS-Gerät verknüpfen";
-        logLine("Connect: Warte auf Bestätigung durch ein Bestandsgerät");
+        logLine("Connect: Pairing-Angebot für ein neues Gerät");
         this.emitStatus({ status: "linking", jid: this.ownJid });
         return { jid: this.ownJid, status: "linking" };
       }
       return await this.completeConnectedSession(xmpp, initialization.replace);
     } catch (error) {
-      if (!allowDegraded) throw error;
       logError("Connect: MLS fehlgeschlagen; eingeschränkter Login", error);
       this.emitError(`MLS nicht verfügbar: ${errorMessage(error)}`);
       return this.completeDegradedSession(xmpp);
@@ -1063,14 +1060,17 @@ export class XmppService {
           return this.initializeMlsDevice(xmpp);
         }
       }
+      if (localIdentity && deviceList.identityKey !== localIdentity.identity_public_key) {
+        const deleted = await native.mlsDeleteOrphanedIdentity(this.account, deviceList.identityKey);
+        if (deleted) return this.initializeMlsDevice(xmpp);
+      }
       if (!localIdentity) {
-        await this.beginDeviceLink(xmpp, deviceList);
+        this.prepareDeviceLinkPrompt(deviceList);
         return { status: "linking" };
       }
       if (deviceList.identityKey !== localIdentity.identity_public_key) {
-        throw new Error(
-          "Die lokale MLS-Identität passt nicht zur Identität auf dem Server. Verknüpfe dieses Gerät oder setze die Identität ausdrücklich zurück.",
-        );
+        this.prepareDeviceLinkPrompt(deviceList, true);
+        return { status: "linking" };
       }
       const ownDevice = deviceList.devices.find((device) => device.id === localIdentity.device_id);
       if (!ownDevice) {
@@ -1097,6 +1097,21 @@ export class XmppService {
       );
     }
     return { status: "ready", replace: false };
+  }
+
+  private prepareDeviceLinkPrompt(deviceList: MlsDeviceList, requiresReset = false): void {
+    if (!deviceList.identityKey) throw new Error("MLS-Identity-Key fehlt.");
+    this.linkIdentityKey = deviceList.identityKey;
+    this.linkCertificate = null;
+    this.deviceLink = {
+      deviceId: "",
+      code: null,
+      certificateReady: false,
+      message: requiresReset
+        ? "Auf dem Server ist eine andere MLS-Identität registriert. Gib in den Einstellungen RESET ein, um ausschließlich die lokale Identität zu löschen und den Pairing-Code anzuzeigen. Server-Geräte werden dabei nicht gelöscht."
+        : "Auf dem Server ist bereits MLS registriert. Möchtest du den Code anzeigen und dieses Gerät damit pairen?",
+    };
+    this.emitDeviceLink();
   }
 
   private async beginDeviceLink(
@@ -1157,12 +1172,25 @@ export class XmppService {
     await this.handleDeviceListNotification(response);
   }
 
-  async requestNewDevicePairing(): Promise<void> {
+  async requestNewDevicePairing(resetConfirmation = ""): Promise<void> {
     const identity = await native.mlsIdentity(this.account);
     if (identity) {
-      throw new Error(
-        "Auf diesem Gerät existiert bereits eine MLS-Identität. Die Rolle „Neues Gerät“ benötigt ein frisches Profil; die vorhandene Identität wird nicht überschrieben.",
-      );
+      if (resetConfirmation !== "RESET") {
+        throw new Error(
+          "Auf diesem Gerät existiert eine MLS-Identität. Gib RESET ein, um ausschließlich die lokale Identität zu löschen. Server-Geräte werden dabei nicht gelöscht.",
+        );
+      }
+      this.requireConnection();
+      const deleted = await native.mlsDeleteIdentity(this.account);
+      if (!deleted) throw new Error("Die lokale MLS-Identität konnte nicht gelöscht werden.");
+      this.clearLinkState();
+      await this.retryDeviceLink().catch((error: unknown) => {
+        logError("Pairing nach dem lokalen Löschen der Identität fortsetzen fehlgeschlagen", error);
+        throw new Error(
+          "Die lokale Identität wurde gelöscht; es wurde kein Server-Gerät gelöscht. Melde dich erneut an, um fortzufahren. Für das Pairing wird ein anderes bestehendes Gerät benötigt.",
+        );
+      });
+      return;
     }
     await this.retryDeviceLink();
   }
