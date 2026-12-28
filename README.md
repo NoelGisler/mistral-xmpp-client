@@ -2,7 +2,7 @@
 
 Ein plattformübergreifender XMPP-Client mit **Tauri 2**, **TypeScript**, **OpenMLS 0.10** und nativem **Direct TLS 1.3**. Desktop, Android und iOS verwenden denselben Frontend-Code und denselben Rust-Kern.
 
-> **Status:** Entwicklungsstand für die derzeitigen ProtoXEP-Entwürfe, keine bestätigte Vollimplementierung. Die Dokumente sind nicht bei der XSF eingereicht und können sich ändern. Live-Server-Interoperability sowie Android-/iOS-Builds stehen noch aus. Nicht abgeschlossene Bereiche sind unten ausdrücklich aufgeführt.
+> **Status:** Entwicklungsstand für die derzeitigen ProtoXEP-Entwürfe, keine bestätigte Vollimplementierung. Die Dokumente sind nicht bei der XSF eingereicht und können sich ändern. Live-Server-Interoperability, Android-Release-Builds sowie iOS-Builds stehen noch aus; ein Android-Debug-APK (arm64) wurde erfolgreich erzeugt. Nicht abgeschlossene Bereiche sind unten ausdrücklich aufgeführt.
 
 ## Implementierte Protokollgrundlagen
 
@@ -110,19 +110,29 @@ npm run tauri dev
 Aktueller Stand:
 
 - `npm test`: **76 Tests bestanden**, einschließlich Transportauswahl über den echten xmpp.js-Connect-Pfad, SRV-Autodetect, MLS-Geräteregistrierung, Device-Linking, Reset-Abläufen, Mail-Krypto (AES-GCM, AES-KW, JWS/Ed25519, HKDF-Testvektoren), Receipt-Regeln, Space-Routing, Replay-Ablehnung und Logging-Schutzregeln.
-- Rust-Core: **22 Tests bestanden** mit echten OpenMLS-Operationen, Zwei-Geräte-Linking, transaktionalem Reset, Mail-State-Persistenz und SRV-Auswahl-/Fallback-Tests.
+- Rust-Core: **24 Tests bestanden** mit echten OpenMLS-Operationen, Zwei-Geräte-Linking, transaktionalem Reset, Mail-State-Persistenz, SRV-Auswahl-/Fallback-Tests und DNS-Resolver-Fallback-Tests.
 - `npm run build`: TypeScript und Vite-Produktionsbuild bestanden.
 
 ### Android und iOS
 
+Das Android-Studio-Projekt liegt unter **`src-tauri/gen/android/`** und ist eingecheckt; `npm run android:init` ist nur nach Änderungen an den Tauri-Mobile-Templates nötig. Voraussetzungen: Java 17+, Android SDK (Platform `android-37.0`, Build-Tools `36.0.0`) und NDK `29.0.13846066`. Die Rust-Ziele (`aarch64-linux-android`, `armv7-linux-androideabi`, `i686-linux-android`, `x86_64-linux-android`) installiert `tauri android init` automatisch.
+
 ```bash
-npm run android:init
-npm run android:dev
+npm run android:dev                                            # Debug auf verbundenem Gerät/Emulator
+npm run tauri android build -- --debug --apk --target aarch64  # einzelnes ABI
+npm run tauri android build -- --debug --apk                   # alle ABIs
+```
+
+Verifiziert unter Linux: Debug-APK für `arm64-v8a` (`org.xmpp.client`, minSdk 24, targetSdk 37) inklusive nativem `libxmpp_client_lib.so`; der Rust-Core inklusive OpenMLS, rusqlite und rustls/aws-lc-rs kompiliert dafür unverändert. Release-Signing und Tests auf einem physischen Gerät stehen noch aus. Das Manifest enthält die `INTERNET`-Berechtigung. Unter Android fehlt `/etc/resolv.conf`: Ist die System-DNS-Konfiguration nicht lesbar, nutzt der SRV-Autodetect öffentliche DNS-Resolver (hickory-Standard) und protokolliert den Fallback als Warnung; die manuelle Service-Angabe bleibt unverändert möglich.
+
+iOS benötigt macOS und Xcode:
+
+```bash
 npm run ios:init
 npm run ios:dev
 ```
 
-Android benötigt Java, Android Studio und das Android SDK. iOS benötigt macOS und Xcode. In der aktuellen Linux-Umgebung wurden keine erfolgreichen Android- oder iOS-Builds ausgeführt.
+iOS-Builds wurden noch nicht ausgeführt.
 
 ## Noch nicht abgeschlossen oder nicht live verifiziert
 

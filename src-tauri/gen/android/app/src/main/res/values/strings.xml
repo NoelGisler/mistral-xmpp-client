@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">"XMPP Client"</string>
+    <string name="main_activity_title">"XMPP Client"</string>
+</resources>

@@ -1,7 +1,12 @@
 use std::{cmp::Reverse, time::Duration};
 
-use anyhow::{Context, Result};
-use hickory_resolver::{system_conf::read_system_conf, TokioAsyncResolver};
+use anyhow::Result;
+use hickory_resolver::{
+    config::{ResolverConfig, ResolverOpts},
+    error::ResolveResult,
+    system_conf::read_system_conf,
+    TokioAsyncResolver,
+};
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -23,7 +28,7 @@ struct SrvEndpoint {
 pub async fn autodetect(domain: &str) -> Result<DetectedConnection> {
     let domain = normalize_dns_name(domain)?;
     let service = format!("_xmpps-client._tcp.{domain}");
-    let (config, mut options) = read_system_conf().context("DNS resolver init failed")?;
+    let (config, mut options) = resolver_config();
     options.timeout = Duration::from_secs(3);
     options.attempts = 1;
     let resolver = TokioAsyncResolver::tokio(config, options);
@@ -43,6 +48,24 @@ pub async fn autodetect(domain: &str) -> Result<DetectedConnection> {
                 .unwrap_or_else(|| fallback(&domain, &service, "no usable SRV record")))
         }
         Err(error) => Ok(fallback(&domain, &service, &error.to_string())),
+    }
+}
+
+fn resolver_config() -> (ResolverConfig, ResolverOpts) {
+    or_public_dns(read_system_conf())
+}
+
+fn or_public_dns(
+    system: ResolveResult<(ResolverConfig, ResolverOpts)>,
+) -> (ResolverConfig, ResolverOpts) {
+    match system {
+        Ok(config) => config,
+        Err(error) => {
+            log::warn!(
+                "system DNS configuration unavailable ({error}); using public DNS for SRV lookups"
+            );
+            (ResolverConfig::default(), ResolverOpts::default())
+        }
     }
 }
 
@@ -132,6 +155,20 @@ mod tests {
         assert_eq!(detected.port, 5223);
         assert!(detected.source.contains("NXDOMAIN"));
         assert!(detected.source.contains("example.org:5223"));
+    }
+
+    #[test]
+    fn resolver_config_keeps_the_system_configuration() {
+        let system = (ResolverConfig::cloudflare(), ResolverOpts::default());
+        let (config, _) = or_public_dns(Ok(system.clone()));
+        assert_eq!(config, system.0);
+    }
+
+    #[test]
+    fn resolver_config_falls_back_to_public_dns() {
+        let error = std::io::Error::new(std::io::ErrorKind::NotFound, "missing resolv.conf");
+        let (config, _) = or_public_dns(Err(error.into()));
+        assert_eq!(config, ResolverConfig::default());
     }
 
     #[test]

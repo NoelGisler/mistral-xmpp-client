@@ -5810,6 +5810,7 @@ dependencies = [
  "base64 0.22.1",
  "hex",
  "hickory-resolver",
+ "log",
  "openmls",
  "openmls_basic_credential",
  "openmls_rust_crypto",
