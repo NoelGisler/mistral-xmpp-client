@@ -270,10 +270,15 @@ test("Bestandsgerät übernimmt pending Anfragen aus der Login-Geräteliste", as
   }
 });
 
-test("Neues Gerät startet ohne Identität und verlangt RESET zum lokalen Löschen", async () => {
+test("Neues Gerät startet ohne Identität und löscht eine vorhandene lokale Identität ohne Bestätigungstext", async () => {
   let identityAvailable = false;
+  const events = [];
   nativeMock(async (command) => {
     if (command === "mls_identity") return identityAvailable ? identity : null;
+    if (command === "mls_delete_identity") {
+      events.push("delete-local");
+      return true;
+    }
     throw new Error(`Unerwarteter Befehl ${command}`);
   });
   const service = serviceWith({});
@@ -283,14 +288,15 @@ test("Neues Gerät startet ohne Identität und verlangt RESET zum lokalen Lösch
     await service.requestNewDevicePairing();
     assert.equal(retries, 1);
     identityAvailable = true;
-    await assert.rejects(service.requestNewDevicePairing(), /RESET/);
-    assert.equal(retries, 1);
+    await service.requestNewDevicePairing();
+    assert.deepEqual(events, ["delete-local"]);
+    assert.equal(retries, 2);
   } finally {
     delete globalThis.window;
   }
 });
 
-test("Lokales Löschen mit RESET entfernt kein Server-Gerät", async () => {
+test("Lokales Löschen entfernt kein Server-Gerät", async () => {
   const events = [];
   nativeMock(async (command) => {
     if (command === "mls_identity") return identity;
@@ -308,7 +314,7 @@ test("Lokales Löschen mit RESET entfernt kein Server-Gerät", async () => {
   const service = serviceWith(xmpp);
   service.retryDeviceLink = async () => { events.push("retry"); };
   try {
-    await service.requestNewDevicePairing("RESET");
+    await service.requestNewDevicePairing();
     assert.deepEqual(events, ["delete-local", "retry"]);
   } finally {
     delete globalThis.window;
@@ -337,7 +343,7 @@ test("Nach dem lokalen Löschen erklärt ein fehlgeschlagener Retry die erneute 
   };
   try {
     await assert.rejects(
-      service.requestNewDevicePairing("RESET"),
+      service.requestNewDevicePairing(),
       /kein Server-Gerät gelöscht[\s\S]*erneut an[\s\S]*anderes bestehendes Gerät/,
     );
     assert.deepEqual(events, ["delete-local", "retry"]);
@@ -366,7 +372,7 @@ test("Fehlt das lokale Löschen, bleibt der Pairing-Retry aus", async () => {
   service.retryDeviceLink = async () => { retries += 1; };
   try {
     await assert.rejects(
-      service.requestNewDevicePairing("RESET"),
+      service.requestNewDevicePairing(),
       /lokale MLS-Identität konnte nicht gelöscht/,
     );
     assert.equal(serverRequests, 0);

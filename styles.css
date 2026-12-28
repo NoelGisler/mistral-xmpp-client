@@ -805,11 +805,11 @@ button:hover:not(:disabled) {
 }
 
 .danger-button {
-  background: #991b1b;
+  background: #8b0000;
 }
 
 .danger-button:hover:not(:disabled) {
-  background: #b91c1c;
+  background: #a50000;
 }
 
 .settings-backdrop {

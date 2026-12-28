@@ -1108,7 +1108,7 @@ export class XmppService {
       code: null,
       certificateReady: false,
       message: requiresReset
-        ? "Auf dem Server ist eine andere MLS-Identität registriert. Gib in den Einstellungen RESET ein, um ausschließlich die lokale Identität zu löschen und den Pairing-Code anzuzeigen. Server-Geräte werden dabei nicht gelöscht."
+        ? "Auf dem Server ist eine andere Identität registriert. Lösche in den Einstellungen mit dem roten Knopf nur die Daten auf diesem Gerät, um den Pairing-Code zu sehen. Die Geräte auf dem Server bleiben dabei unverändert."
         : "Auf dem Server ist bereits MLS registriert. Möchtest du den Code anzeigen und dieses Gerät damit pairen?",
     };
     this.emitDeviceLink();
@@ -1172,14 +1172,9 @@ export class XmppService {
     await this.handleDeviceListNotification(response);
   }
 
-  async requestNewDevicePairing(resetConfirmation = ""): Promise<void> {
+  async requestNewDevicePairing(): Promise<void> {
     const identity = await native.mlsIdentity(this.account);
     if (identity) {
-      if (resetConfirmation !== "RESET") {
-        throw new Error(
-          "Auf diesem Gerät existiert eine MLS-Identität. Gib RESET ein, um ausschließlich die lokale Identität zu löschen. Server-Geräte werden dabei nicht gelöscht.",
-        );
-      }
       this.requireConnection();
       const deleted = await native.mlsDeleteIdentity(this.account);
       if (!deleted) throw new Error("Die lokale MLS-Identität konnte nicht gelöscht werden.");

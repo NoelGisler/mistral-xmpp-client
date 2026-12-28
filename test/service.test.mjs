@@ -133,7 +133,7 @@ test("Aktive und dormante MLS-Geräte werden nicht erneut registriert", async ()
   }
 });
 
-test("Eine Identitätsdifferenz mit lokalen Daten bietet RESET statt automatisches Löschen", async () => {
+test("Eine Identitätsdifferenz mit lokalen Daten bietet lokales Löschen statt automatisches Löschen", async () => {
   let deletions = 0;
   nativeMock(async (command) => {
     if (command === "mls_identity") return identity;
@@ -158,7 +158,7 @@ test("Eine Identitätsdifferenz mit lokalen Daten bietet RESET statt automatisch
   try {
     assert.deepEqual(await service.initializeMlsDevice(xmpp), { status: "linking" });
     assert.equal(deletions, 1);
-    assert.match(service.deviceLinkState.message, /RESET/);
+    assert.match(service.deviceLinkState.message, /roten Knopf/);
   } finally {
     delete globalThis.window;
   }

@@ -46,7 +46,6 @@ interface RendererState {
   resetPassword: string;
   resetConfirmation: string;
   approvalCodes: Map<string, string>;
-  pairingResetConfirmation: string;
   login: {
     jid: string;
     password: string;
@@ -80,7 +79,6 @@ const state: RendererState = {
   resetPassword: "",
   resetConfirmation: "",
   approvalCodes: new Map(),
-  pairingResetConfirmation: "",
   login: {
     jid: "",
     password: "",
@@ -345,8 +343,7 @@ async function requestNewDevicePairing(): Promise<void> {
   state.busy = true;
   render();
   try {
-    await xmppService.requestNewDevicePairing(state.pairingResetConfirmation);
-    state.pairingResetConfirmation = "";
+    await xmppService.requestNewDevicePairing();
   } catch (error) {
     state.error = errorMessage(error);
   } finally {
@@ -364,7 +361,6 @@ async function completeDeviceLink(): Promise<void> {
     state.ownJid = result.jid;
     state.status = result.status;
     state.settingsOpen = false;
-    state.pairingResetConfirmation = "";
     state.resetPassword = "";
     state.resetConfirmation = "";
   } catch (error) {
@@ -384,7 +380,6 @@ async function continueDegraded(): Promise<void> {
     state.ownJid = result.jid;
     state.status = result.status;
     state.settingsOpen = false;
-    state.pairingResetConfirmation = "";
     state.resetPassword = "";
     state.resetConfirmation = "";
   } catch (error) {
@@ -574,25 +569,10 @@ function renderPairingRoleSelector(container: HTMLElement): void {
 function renderNewDeviceSettings(container: HTMLElement): void {
   const link = xmppService.deviceLinkState;
   const section = element("section", "settings-section");
-  const resetLabel = element("label", "reset-confirmation-label");
-  const resetInput = element("input");
-  resetInput.type = "text";
-  resetInput.value = state.pairingResetConfirmation;
-  resetInput.placeholder = "RESET";
-  resetInput.autocomplete = "off";
-  resetInput.disabled = state.busy;
-  resetInput.addEventListener("input", () => {
-    state.pairingResetConfirmation = resetInput.value;
-  });
-  resetLabel.append(
-    element("span", "", "Vorhandene lokale Identität löschen? Zum Bestätigen RESET eingeben"),
-    resetInput,
-  );
   section.append(
     element("h3", "settings-section-title", "MLS-Pairing: neues Gerät"),
     element("p", "settings-hint", "Dieses Gerät registriert sich ohne Zertifikat. Nachdem ein bestehendes Gerät bestätigt hat, erscheint hier der sechsstellige Code. Gib ihn auf dem bestehenden Gerät ein."),
-    element("p", "settings-hint", "Mit RESET wird ausschließlich die lokale Identität gelöscht; dabei wird kein Server-Gerät entfernt. Für das Pairing wird anschließend ein anderes bestehendes Gerät benötigt."),
-    resetLabel,
+    element("p", "settings-hint", "Der rote Knopf löscht falls vorhanden nur die Daten auf diesem Gerät, nicht die Geräte auf dem Server. Zum Pairing brauchst du danach ein anderes bestehendes Gerät."),
     element("p", "settings-status", link?.message ?? "Pairing wird vorbereitet…"),
   );
   if (link?.code) {
@@ -601,7 +581,7 @@ function renderNewDeviceSettings(container: HTMLElement): void {
     section.append(codeRow);
   }
   const actions = element("div", "button-row");
-  const request = element("button", "secondary-button", link?.code
+  const request = element("button", "danger-button", link?.code
     ? "Pairing-Status aktualisieren"
     : link?.deviceId ? "Pairing-Code anfordern" : "Code anzeigen und pairen");
   request.type = "button";
@@ -1116,7 +1096,6 @@ xmppService.onStatus((payload) => {
     state.newKind = "direct";
     state.settingsOpen = false;
     state.settingsPairingRole = "existing";
-    state.pairingResetConfirmation = "";
     state.mobilePanel = "list";
     state.composeBody = "";
     state.mailSetup = null;
