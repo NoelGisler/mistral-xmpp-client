@@ -803,6 +803,7 @@ export class XmppService {
     }
     if (ciphertext) {
       assertNoOuterContent(stanza);
+      await this.ensureConversation(xmpp, route);
       await this.processEncrypted(stanza, route, ciphertext, seq, entry);
       return;
     }
