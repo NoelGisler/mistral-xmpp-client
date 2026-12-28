@@ -56,6 +56,7 @@ export interface MailLetter {
   recipients: string[];
   content?: string;
   change?: Element;
+  changes: Element[];
   seen?: string;
   replyTo?: string;
   corrects?: string;
@@ -153,7 +154,7 @@ export function buildLetter(input: {
   subject?: string;
   recipients: string[];
   content?: string;
-  change?: Element;
+  change?: Element | Element[];
   seen?: string;
   side?: string;
   replyTo?: string;
@@ -172,7 +173,7 @@ export function buildLetter(input: {
   if (!input.side && !subject) throw new Error("Ein Main-Thread-Letter benötigt ein Subject.");
   if (input.side && subject) throw new Error("Ein Side Letter darf kein Subject haben.");
   if (!input.content && !input.change && !input.reactions) throw new Error("Letter ohne Inhalt oder Änderung.");
-  const change = input.change ? validateChange(input.change) : undefined;
+  const changes = input.change ? validateChanges(input.change) : [];
   return xml("letter", {
     xmlns: MAIL_NAMESPACE,
     topic,
@@ -184,7 +185,7 @@ export function buildLetter(input: {
     ...(input.importance && input.importance !== "normal" ? { importance: input.importance } : {}),
   },
     ...(!input.side ? [xml("subject", {}, subject)] : []),
-    ...(change ? [change] : []),
+    ...changes,
     ...(input.reactions ? [xml("reactions", { xmlns: REACTIONS_NAMESPACE, id: input.reactions.target },
       xml("reaction", {}, input.reactions.emoji))] : []),
     ...recipients.map((jid) => xml("to", { jid })),
@@ -215,6 +216,7 @@ export function parseLetter(xmlText: string): MailLetter {
   if (reactions && (!reactions.attrs.id || !reaction)) throw new Error("Ungültige Mail-Reaction.");
   const importance = element.attrs.importance ?? "normal";
   if (!["quiet", "normal", "important"].includes(importance)) throw new Error("Ungültige Mail-Wichtigkeit.");
+  const changes = element.getChildElements().filter((child) => isChange(child));
   return {
     element,
     topic,
@@ -223,7 +225,8 @@ export function parseLetter(xmlText: string): MailLetter {
     subject: subject == null ? undefined : normalizeSubject(subject),
     recipients,
     content: element.getChildText("content", MAIL_NAMESPACE) || undefined,
-    change: element.getChildElements().find((child) => isChange(child)),
+    change: changes[0],
+    changes,
     seen: element.attrs.seen,
     replyTo: element.attrs["reply-to"],
     corrects: element.attrs.corrects,
@@ -233,24 +236,29 @@ export function parseLetter(xmlText: string): MailLetter {
 }
 
 export function buildPost(input: {
-  change?: Element;
+  change?: Element | Element[];
   keyPackets: Map<string, string>;
   recipients: string[];
   data: string;
   keyHash: string;
   size: number;
   sha256: string;
+  side?: string;
 }): Element {
   if (input.data.length > 65_536) {
     throw new Error("Letters über 64 KiB benötigen HTTP File Upload; dieser ist noch nicht implementiert.");
   }
+  if (input.side !== undefined && !/^[0-9a-f]{16}$/.test(input.side)) throw new Error("Ungültige Side-Thread-ID.");
   const packets = input.recipients.map((jid) => {
     const packet = input.keyPackets.get(jid);
     if (!packet) throw new Error(`Key Packet für ${jid} fehlt.`);
     return xml("to", { jid }, packet);
   });
-  return xml("post", { xmlns: MAIL_NAMESPACE },
-    ...(input.change ? [validateChange(input.change)] : []),
+  return xml("post", {
+    xmlns: MAIL_NAMESPACE,
+    ...(input.side ? { side: input.side } : {}),
+  },
+    ...(input.change ? validateChanges(input.change) : []),
     ...packets,
     xml("data", {
       "key-hash": input.keyHash,
@@ -258,6 +266,43 @@ export function buildPost(input: {
       sha256: input.sha256,
     }, input.data),
   );
+}
+
+export function buildResealRequest(input: {
+  jid: string;
+  keys: { entry: string; packet: string }[];
+  side?: string;
+}): Element {
+  const jid = bareJid(input.jid);
+  if (!jid) throw new Error("Reseal ohne gültige JID.");
+  if (input.keys.length === 0 || input.keys.length > 100) {
+    throw new Error("Reseal benötigt zwischen 1 und 100 Key Packets.");
+  }
+  if (input.side !== undefined && !/^[0-9a-f]{16}$/.test(input.side)) throw new Error("Ungültige Side-Thread-ID.");
+  return xml("reseal", {
+    xmlns: MAIL_NAMESPACE,
+    jid,
+    ...(input.side ? { side: input.side } : {}),
+  }, ...input.keys.map((key) => {
+    if (decodeBase64(key.entry).length !== 32) throw new Error("Reseal-Key mit ungültiger Entry-ID.");
+    decodeBase64(key.packet);
+    return xml("key", { entry: key.entry }, key.packet);
+  }));
+}
+
+export function buildSupplyRequest(entries: Element[]): Element {
+  if (entries.length === 0) throw new Error("Supply ohne Entries.");
+  return xml("supply", { xmlns: MAIL_NAMESPACE }, ...entries);
+}
+
+export function parseHistoryMissing(stanza: Element): string[] {
+  const error = stanza.getChild("error");
+  const missing = stanza.getChild("history-missing", MAIL_NAMESPACE)
+    ?? error?.getChild("history-missing", MAIL_NAMESPACE);
+  if (!missing) return [];
+  return missing.getChildren("missing", MAIL_NAMESPACE)
+    .map((element) => element.attrs.entry ?? "")
+    .filter((entry) => entry.length > 0);
 }
 
 export async function parseMailEntry(
@@ -481,7 +526,11 @@ export function validateRecordTransition(
 ): void {
   const record = entry.record;
   const changes = record.element.getChildElements().filter((child) => isChange(child));
-  if (changes.length > 1) throw new Error("Mehrere gleichzeitige Mail-Änderungen werden noch nicht unterstützt.");
+  const kinds = new Set(changes.map((change) => change.getName()));
+  if (kinds.size > 1) throw new Error("Nur eine Art von Mail-Änderung pro Record.");
+  if (changes.length > 1 && !changes.every((change) => change.getName() === "add")) {
+    throw new Error("Nur mehrere Adds sind als kombinierte Mail-Änderung zulässig.");
+  }
   const change = changes[0]?.getName();
   if (!previous) {
     if (record.number !== 1 || change !== "start" || !letter || record.ended) {
@@ -497,7 +546,7 @@ export function validateRecordTransition(
   if (!letter && change !== "left" && change !== "remove") {
     throw new Error("Mail-Änderung ohne signierten Letter.");
   }
-  if (change === "add" && changes[0].attrs.history === "none") {
+  if (change === "add" && changes.some((element) => element.attrs.history === "none")) {
     if (record.part === previous.part) throw new Error("history='none' benötigt einen neuen Record-Part.");
   } else if (record.part !== previous.part) {
     throw new Error("Nur history='none' darf einen neuen Record-Part beginnen.");
@@ -513,16 +562,18 @@ export function validateRecordTransition(
     case undefined:
       break;
     case "add": {
-      const jid = bareJid(changes[0].attrs.jid ?? "");
-      const history = changes[0].attrs.history;
-      if (!jid || !["all", "none"].includes(history) || expected.some((member) => member.jid === jid)) {
-        throw new Error("Ungültiges Add in Mail Record.");
+      for (const element of changes) {
+        const jid = bareJid(element.attrs.jid ?? "");
+        const history = element.attrs.history;
+        if (!jid || !["all", "none"].includes(history) || expected.some((member) => member.jid === jid)) {
+          throw new Error("Ungültiges Add in Mail Record.");
+        }
+        expected.push({
+          jid,
+          owner: false,
+          since: history === "none" ? record.part : author?.since,
+        });
       }
-      expected.push({
-        jid,
-        owner: false,
-        since: history === "none" ? record.part : author?.since,
-      });
       break;
     }
     case "remove": {
@@ -578,6 +629,18 @@ function validateChange(change: Element): Element {
     throw new Error("Add benötigt history='all' oder 'none'.");
   }
   return change;
+}
+
+function validateChanges(changes: Element | Element[]): Element[] {
+  const list = Array.isArray(changes) ? changes : [changes];
+  if (list.length === 0) throw new Error("Leere Mail-Änderung.");
+  const validated = list.map((change) => validateChange(change));
+  const kinds = new Set(validated.map((change) => change.getName()));
+  if (kinds.size > 1) throw new Error("Nur eine Art von Mail-Änderung pro Letter.");
+  if (kinds.size === 1 && !validated.every((change) => change.getName() === "add") && validated.length > 1) {
+    throw new Error("Nur mehrere Adds sind als kombinierte Mail-Änderung zulässig.");
+  }
+  return validated;
 }
 
 function isChange(element: Element): boolean {

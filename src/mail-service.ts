@@ -18,8 +18,11 @@ import {
   buildMailPosition,
   buildMailboxRequest,
   buildPost,
+  buildResealRequest,
+  buildSupplyRequest,
   MAIL_NAMESPACE,
   parseContent,
+  parseHistoryMissing,
   parseKeys,
   parseLetter,
   parseMailbox,
@@ -42,6 +45,7 @@ import {
   importMailCertificate,
   importMailIdentity,
   openMailLetter,
+  resealSessionKey,
   sealMailLetter,
   signMailXml,
   verifyMailSignature,
@@ -57,6 +61,7 @@ import {
   recoveryCodeId,
   type RecoveryList,
 } from "./protocols/recovery.js";
+import { encodeBase64 } from "./protocols/binary.js";
 import { native } from "./tauri.js";
 
 const DISCO_ITEMS = "http://jabber.org/protocol/disco#items";
@@ -89,6 +94,7 @@ interface ProcessedEntry {
   entry: MailEntry;
   letter?: MailLetter;
   gap: boolean;
+  sessionKey?: string;
 }
 
 export class MailService {
@@ -299,7 +305,7 @@ export class MailService {
     const previous = existing ?? (start ? undefined : this.topics.get(topicKey(topic)));
     validateRecordChain(entry.record, previous);
     validateRecordTransition(entry, parsedLetter, previous);
-    this.processed.set(entry.record.id, { entry, letter: parsedLetter, gap: false });
+    this.processed.set(entry.record.id, { entry, letter: parsedLetter, gap: false, sessionKey: sealed.sessionKey });
     this.advanceTopic(entry.record.id);
     this.acceptedTopics.add(topicKey(topic));
     this.strangerTopics.delete(topicKey(topic));
@@ -330,6 +336,39 @@ export class MailService {
     this.requireIdentity();
     if (this.strangerTopics.has(topicKey(topic, side)) || this.processed.get(entryId)?.gap) return;
     await this.hooks.iq("set", buildMailPosition(entryId, entryId, side), bareJid(topic));
+  }
+
+  async resealKeys(topic: string, jid: string, entryIds: string[], side?: string): Promise<void> {
+    this.requireIdentity();
+    const certificate = await this.certificate(jid, topic);
+    const keys: { entry: string; packet: string }[] = [];
+    for (const entryId of entryIds.slice(0, 100)) {
+      const processed = this.processed.get(entryId);
+      if (!processed?.sessionKey) continue;
+      const packet = await resealSessionKey({
+        sessionKey: processed.sessionKey,
+        certificate,
+      });
+      keys.push({ entry: entryId, packet });
+    }
+    if (keys.length === 0) throw new Error("Keine lokalen Session Keys für das Reseal vorhanden.");
+    await this.hooks.iq("set", buildResealRequest({ jid, keys, side }), bareJid(topic));
+  }
+
+  async supplyEntries(topic: string, entryIds: string[]): Promise<void> {
+    this.requireIdentity();
+    const entries: Element[] = [];
+    for (const entryId of entryIds) {
+      const processed = this.processed.get(entryId);
+      if (!processed) continue;
+      const entry = xml("entry", { xmlns: MAIL_NAMESPACE },
+        xml("record", {}, encodeBase64(processed.entry.record.bytes)),
+        ...(processed.entry.data ? [xml("data", {}, processed.entry.data)] : []),
+      );
+      entries.push(entry);
+    }
+    if (entries.length === 0) throw new Error("Keine lokalen Entries für das Supply vorhanden.");
+    await this.hooks.iq("set", buildSupplyRequest(entries), bareJid(topic));
   }
 
   async fetchMailbox(after?: string): Promise<void> {
@@ -383,6 +422,7 @@ export class MailService {
       if (entry.record.previous) await this.fetchHistory(entry.record.topic, entry.record.previous, entry.record.side);
     }
     let letter: MailLetter | undefined;
+    let sessionKey: string | undefined;
     if (entry.data && entry.record.data) {
       const identity = this.requireIdentity();
       if (!entry.record.author) throw new Error("Letter-Record ohne Autor.");
@@ -396,6 +436,7 @@ export class MailService {
         identity,
         authorCertificate: author,
       });
+      sessionKey = encodeBase64(opened.sessionKey);
       letter = parseLetter(opened.xml);
       validateRecordLetter(entry, letter);
       if (chainValid) validateRecordTransition(entry, letter, previous);
@@ -417,7 +458,7 @@ export class MailService {
           }
         }
         this.emitted.add(entry.record.id);
-        this.processed.set(entry.record.id, { entry, letter, gap });
+        this.processed.set(entry.record.id, { entry, letter, gap, sessionKey });
         this.hooks.emitMessage({
           id: entry.record.id,
           entryId: entry.record.id,
@@ -444,7 +485,7 @@ export class MailService {
       }
       if (letter.reactions) {
         this.emitted.add(entry.record.id);
-        this.processed.set(entry.record.id, { entry, letter, gap });
+        this.processed.set(entry.record.id, { entry, letter, gap, sessionKey });
         this.hooks.emitMessage({
           id: entry.record.id,
           entryId: entry.record.id,
@@ -468,7 +509,7 @@ export class MailService {
     }
     if (chainValid) validateRecordTransition(entry, letter, previous);
     this.emitted.add(entry.record.id);
-    this.processed.set(entry.record.id, { entry, letter, gap });
+    this.processed.set(entry.record.id, { entry, letter, gap, sessionKey });
     this.hooks.emitMessage({
       id: entry.record.id,
       entryId: entry.record.id,

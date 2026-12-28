@@ -283,6 +283,26 @@ export async function openMailLetter(input: {
   throw new Error(`Mail Letter konnte nicht geöffnet werden: ${errorMessage(lastError)}`);
 }
 
+export async function resealSessionKey(input: {
+  sessionKey: string;
+  certificate: openpgp.PublicKey;
+  date?: Date;
+}): Promise<string> {
+  const keyBytes = decodeBase64(input.sessionKey);
+  if (keyBytes.length !== 32) throw new Error("Mail Session Key muss 32 Bytes haben.");
+  const packet = await openpgp.encryptSessionKey({
+    data: keyBytes,
+    algorithm: "aes256",
+    aeadAlgorithm: "ocb",
+    encryptionKeys: input.certificate,
+    format: "binary",
+    date: input.date ?? new Date(),
+    config: CONFIG,
+  });
+  await assertKeyPacket(packet);
+  return encodeBase64(packet);
+}
+
 export async function verifyDetachedMailSignature(input: {
   recordBytes: Uint8Array;
   signature: string;
