@@ -177,6 +177,12 @@ export const native = {
     nativeInvoke<void>("app_data_save", { account, dataKey, value }),
   appDataDelete: (account: string, dataKey: string) =>
     nativeInvoke<boolean>("app_data_delete", { account, dataKey }),
+  appDataList: (account: string, prefix: string) =>
+    nativeInvoke<[string, string][]>("app_data_list", { account, prefix }),
+  backupEncrypt: (plaintext: string, passphrase: string) =>
+    nativeInvoke<string>("backup_encrypt", { plaintext, passphrase }),
+  backupDecrypt: (encrypted: string, passphrase: string) =>
+    nativeInvoke<string>("backup_decrypt", { encrypted, passphrase }),
 };
 
 export async function onNativeLog(listener: (event: LogEvent) => void): Promise<() => void> {

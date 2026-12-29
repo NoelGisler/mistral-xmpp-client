@@ -12,7 +12,6 @@ import {
   type IncomingMessage,
 } from "./messages.js";
 import { channelAddress, type SpaceListEntry } from "./protocols/groups.js";
-import { formatRecoveryCode } from "./protocols/recovery.js";
 import { getLogText, installErrorHooks, logError, logLine, onLog } from "./logger.js";
 import { isTauri, native, onNativeLog } from "./tauri.js";
 
@@ -41,8 +40,6 @@ interface RendererState {
   newSubject: string;
   newRecipients: string;
   mailSetup: MailSetupChallenge | null;
-  mailSetupCode: string;
-  mailSetupConfirmed: boolean;
   approvalCodes: Map<string, string>;
   pairingResetConfirmation: string;
   login: {
@@ -72,8 +69,6 @@ const state: RendererState = {
   newSubject: "",
   newRecipients: "",
   mailSetup: null,
-  mailSetupCode: "",
-  mailSetupConfirmed: false,
   approvalCodes: new Map(),
   pairingResetConfirmation: "",
   login: {
@@ -470,6 +465,7 @@ function switchTab(tab: AppTab): void {
   }
   const active = activeConversation();
   xmppService.setActiveGroup(active?.kind === "group" ? active.peerJid : null);
+  requestMailPositions(active);
   render();
 }
 
@@ -694,35 +690,19 @@ function renderMailSetup(container: HTMLElement): void {
   if (xmppService.mailReady) return;
   const section = element("section", "mail-setup-panel");
   section.append(element("h2", "section-heading", "Mail Topics einrichten"));
-  if (state.mailSetup?.generated && state.mailSetup.code) {
-    section.append(
-      element("p", "", "Diesen neuen Recovery-Code sicher außerhalb des Geräts aufbewahren:"),
-      element("code", "recovery-code", formatRecoveryCode(state.mailSetup.code)),
-    );
-    const confirmation = element("label", "recovery-confirmation");
-    const checkbox = element("input");
-    checkbox.type = "checkbox";
-    checkbox.checked = state.mailSetupConfirmed;
-    checkbox.addEventListener("change", () => {
-      state.mailSetupConfirmed = checkbox.checked;
-      byId<HTMLButtonElement>("mail-setup-complete").disabled = !checkbox.checked || state.busy;
-    });
-    confirmation.append(checkbox, element("span", "", "Ich habe den Code sicher aufbewahrt."));
-    section.append(confirmation);
+  if (!state.mailSetup) {
+    section.append(element("p", "", "Prüfen, ob Mail Topics für dieses Konto verfügbar und aktiviert ist."));
   } else {
-    section.append(element("p", "", "Recovery-Code eingeben, um vorhandene Mail-Keys wiederherzustellen oder ein Backup zu erneuern."));
-    const input = element("input");
-    input.id = "mail-setup-code";
-    input.value = state.mailSetupCode;
-    input.autocomplete = "off";
-    input.placeholder = "Recovery-Code";
-    input.addEventListener("input", () => { state.mailSetupCode = input.value; });
-    section.append(input);
+    section.append(element("p", "", state.mailSetup.enabled
+      ? "Mail ist für das Konto aktiviert. Dieses Gerät kann jetzt eigene Mail-Schlüssel erstellen und neue Letters empfangen."
+      : "Mail ist für das Konto deaktiviert. Durch die Aktivierung können Members dir wieder Mail Topics senden."));
+    section.append(element("p", "",
+      "Letters und Topic Keys bleiben auf diesem Gerät. Ältere Letters werden ohne Encrypted Device Sync oder Mail Archive nicht von anderen Geräten übernommen."));
   }
-  const button = element("button", "secondary-button", state.mailSetup?.generated ? "Code bestätigt, Mail einrichten" : "Einrichten / Wiederherstellen");
+  const button = element("button", "secondary-button", state.mailSetup ? "Mail auf diesem Gerät einrichten" : "Verfügbarkeit prüfen");
   button.id = "mail-setup-complete";
   button.type = "button";
-  button.disabled = state.busy || Boolean(state.mailSetup?.generated && !state.mailSetupConfirmed);
+  button.disabled = state.busy;
   button.addEventListener("click", () => { void completeMailSetup(); });
   section.append(button);
   container.append(section);
@@ -733,20 +713,12 @@ async function completeMailSetup(): Promise<void> {
   state.error = null;
   render();
   try {
-    let challenge = state.mailSetup;
-    if (!challenge || !challenge.generated) {
-      challenge = await xmppService.prepareMailSetup(state.mailSetupCode);
-      state.mailSetup = challenge;
-      if (challenge.requiresCode) throw new Error("Recovery-Code erforderlich.");
-      if (challenge.generated) {
-        state.mailSetupConfirmed = false;
-        return;
-      }
+    if (!state.mailSetup) {
+      state.mailSetup = await xmppService.prepareMailSetup();
+      return;
     }
-    await xmppService.completeMailSetup(challenge, state.mailSetupCode || challenge.code);
+    await xmppService.completeMailSetup(state.mailSetup);
     state.mailSetup = null;
-    state.mailSetupCode = "";
-    state.mailSetupConfirmed = false;
   } catch (error) {
     state.error = errorMessage(error);
   } finally {
@@ -841,6 +813,13 @@ function renderSpaceSections(container: HTMLElement): void {
   container.append(section);
 }
 
+function requestMailPositions(conversation: Conversation | null): void {
+  if (conversation?.kind !== "mail" || !conversation.peerJid || !xmppService.mailReady) return;
+  void xmppService.fetchMailPositions(conversation.peerJid, conversation.side).catch((error: unknown) => {
+    state.error = errorMessage(error);
+  });
+}
+
 function conversationButton(conversation: Conversation): HTMLButtonElement {
   const button = element("button", "conversation-item");
   button.type = "button";
@@ -858,6 +837,7 @@ function conversationButton(conversation: Conversation): HTMLButtonElement {
     state.newKind = conversation.kind;
     state.activeId = conversation.id;
     xmppService.setActiveGroup(conversation.kind === "group" ? conversation.peerJid : null);
+    requestMailPositions(conversation);
     state.mobilePanel = "chat";
     state.composeBody = "";
     state.error = null;
@@ -898,6 +878,7 @@ async function openConversation(): Promise<void> {
     state.newKind = identity.kind;
     state.activeId = identity.id;
     xmppService.setActiveGroup(identity.kind === "group" ? identity.peerJid : null);
+    requestMailPositions(state.conversations.get(identity.id) ?? null);
     state.mobilePanel = "chat";
     state.composeBody = "";
     state.newTarget = "";
@@ -1047,7 +1028,7 @@ function upsertMessage(message: IncomingMessage | ChatMessage): void {
     });
   }
   if (activeConversation()?.id === identity.id && chatMessage.kind === "mail" && chatMessage.entryId &&
-      !chatMessage.isOwn && !chatMessage.stranger && !chatMessage.gap) {
+      !chatMessage.isOwn && !chatMessage.stranger) {
     void xmppService.markMailRead(identity.peerJid, chatMessage.entryId, chatMessage.side).catch((error: unknown) => {
       state.error = errorMessage(error);
     });

@@ -69,6 +69,7 @@ import {
 } from "./protocols/groups-crypto.js";
 import { isTauri, native, type DeviceIdentity, type GroupData } from "./tauri.js";
 import { MailService, type MailSetupChallenge } from "./mail-service.js";
+import { BackupService } from "./backup-service.js";
 import { logError, logLine } from "./logger.js";
 import { encodeBase64, decodeBase64 as decodeBase64Bytes } from "./protocols/binary.js";
 import { padSpaces, trimSpaces } from "./protocols/padding.js";
@@ -81,7 +82,6 @@ export interface ConnectOptions {
   service?: string;
   resource?: string;
   caCertificatePem?: string;
-  recoveryCode?: string;
   mailService?: string;
 }
 
@@ -166,7 +166,7 @@ export class XmppService {
   private linkIdentityKey: string | null = null;
   private linkCertificate: string | null = null;
   private linkRequests = new Map<string, DeviceLinkRequest>();
-  private pendingMailOptions: { recoveryCode?: string; mailService?: string } = {};
+  private pendingMailOptions: { mailService?: string } = {};
   private connectionStage = "Setup";
   private mlsDegraded = false;
   private ownPlaintext = new Map<string, ChatMessage>();
@@ -187,9 +187,11 @@ export class XmppService {
   private activeGroup: string | null = null;
   private stanzaQueue: Promise<void> = Promise.resolve();
   private mail: MailService;
+  readonly backup: BackupService;
 
   constructor() {
     this.mail = this.makeMailService();
+    this.backup = this.makeBackupService();
   }
 
   onStatus(listener: StatusListener): () => void {
@@ -242,14 +244,19 @@ export class XmppService {
     return this.mail.service;
   }
 
-  async prepareMailSetup(recoveryCode?: string): Promise<MailSetupChallenge> {
+  async prepareMailSetup(): Promise<MailSetupChallenge> {
     this.requireConnection();
-    return this.mail.prepareSetup(recoveryCode);
+    return this.mail.prepareSetup();
   }
 
-  async completeMailSetup(challenge: MailSetupChallenge, recoveryCode?: string): Promise<void> {
+  async completeMailSetup(challenge: MailSetupChallenge, lost = false): Promise<void> {
     this.requireConnection();
-    await this.mail.completeSetup(challenge, recoveryCode);
+    await this.mail.completeSetup(challenge, lost);
+  }
+
+  async fetchMailPositions(topic: string, side?: string): Promise<void> {
+    this.requireConnection();
+    await this.mail.fetchPositions(topic, side);
   }
 
   async markMailRead(topic: string, entryId: string, side?: string): Promise<void> {
@@ -332,10 +339,7 @@ export class XmppService {
       await xmpp.start();
       this.ownJid = xmpp.jid?.toString?.() || this.ownJid || account;
       this.account = bareJid(this.ownJid || account);
-      this.pendingMailOptions = {
-        recoveryCode: options.recoveryCode,
-        mailService: options.mailService,
-      };
+      this.pendingMailOptions = { mailService: options.mailService };
       this.connectionStage = "MLS-Gerät initialisieren";
       logLine(`Connect: ${this.connectionStage}`);
       return this.completeMlsLogin(xmpp);
@@ -358,6 +362,7 @@ export class XmppService {
 
   async disconnect(): Promise<void> {
     const xmpp = this.xmpp;
+    await this.backup.clearCodes().catch(() => undefined);
     this.xmpp = null;
     this.ownJid = "";
     this.account = "";
@@ -1133,10 +1138,7 @@ export class XmppService {
     });
     this.connectionStage = "Mail initialisieren";
     logLine(`Connect: ${this.connectionStage}`);
-    await this.mail.initialize(
-      this.pendingMailOptions.recoveryCode,
-      this.pendingMailOptions.mailService,
-    ).catch((error: unknown) => {
+    await this.mail.initialize(this.pendingMailOptions.mailService).catch((error: unknown) => {
       this.emitError(`[${this.connectionStage}] ${errorMessage(error)}`);
     });
     this.connectionStage = "eingeschränkt verbunden";
@@ -1155,10 +1157,7 @@ export class XmppService {
     await this.requestSpaceList(xmpp);
     this.connectionStage = "Mail initialisieren";
     logLine(`Connect: ${this.connectionStage}`);
-    await this.mail.initialize(
-      this.pendingMailOptions.recoveryCode,
-      this.pendingMailOptions.mailService,
-    ).catch((error: unknown) => {
+    await this.mail.initialize(this.pendingMailOptions.mailService).catch((error: unknown) => {
       this.emitError(`[${this.connectionStage}] ${errorMessage(error)}`);
       return false;
     });
@@ -1652,6 +1651,28 @@ export class XmppService {
     }
     this.pendingSpaceInfoKeys.set(normalized, { key, expires: Date.now() + 7 * 86_400_000 });
     return true;
+  }
+
+  private makeBackupService(): BackupService {
+    return new BackupService({
+      account: () => this.account,
+      iq: (type, child) => {
+        const xmpp = this.requireConnection();
+        return this.iqRequest(xmpp, type, child);
+      },
+      upload: async (url, data) => {
+        const response = await fetch(url, {
+          method: "PUT",
+          body: Uint8Array.from(data).buffer as ArrayBuffer,
+        });
+        if (!response.ok) throw new Error(`Backup-Upload fehlgeschlagen (${response.status}).`);
+      },
+      download: async (url) => {
+        const response = await fetch(url);
+        if (!response.ok) throw new Error(`Backup-Download fehlgeschlagen (${response.status}).`);
+        return new Uint8Array(await response.arrayBuffer());
+      },
+    });
   }
 
   private makeMailService(): MailService {

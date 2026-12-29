@@ -431,6 +431,19 @@ impl IdentityStore {
         Ok(rows.next()?.map(|row| row.get(0)).transpose()?)
     }
 
+    pub fn list_app_data(&self, account: &str, prefix: &str) -> Result<Vec<(String, String)>> {
+        let account = normalize_account(account)?;
+        let mut statement = self.provider.connection().prepare(
+            "SELECT data_key, value FROM xmpp_app_data
+             WHERE account = ?1 AND substr(data_key, 1, length(?2)) = ?2
+             ORDER BY data_key",
+        )?;
+        let rows = statement.query_map(rusqlite::params![account, prefix], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn delete_app_data(&self, account: &str, data_key: &str) -> Result<bool> {
         let account = normalize_account(account)?;
         let changed = self.provider.connection().execute(

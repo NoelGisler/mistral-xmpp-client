@@ -6,6 +6,7 @@ import {
   equalBytes,
   sha256,
 } from "./binary.js";
+import { padSpaces, SMALL_PADDING_LENGTHS, trimSpaces } from "./padding.js";
 
 export const MAIL_NAMESPACE = "urn:xmpp:mail-topics:1";
 
@@ -397,6 +398,61 @@ export async function deriveMailPrivateDataKey(mailKey: Uint8Array): Promise<Uin
 
 export async function deriveMailRecoveryKey(recoveryCodeBytes: Uint8Array): Promise<Uint8Array> {
   return hkdfSha256({ ikm: recoveryCodeBytes, info: "XMPP Mail Recovery v1", length: 32 });
+}
+
+export async function deriveMailReceiptKey(topicKey: Uint8Array): Promise<Uint8Array> {
+  if (topicKey.length !== 32) throw new Error("Ein Topic Key muss 32 Bytes haben.");
+  return hkdfSha256({ ikm: topicKey, info: "XMPP Mail Receipts v1", length: 32 });
+}
+
+export async function sealMailReceipt(input: {
+  receipt: string;
+  topicKey: Uint8Array;
+  topic: string;
+  side?: string;
+  member: string;
+  version: number;
+}): Promise<string> {
+  if (!Number.isSafeInteger(input.version) || input.version < 1) {
+    throw new Error("Ungültige Receipt-Version.");
+  }
+  const key = await deriveMailReceiptKey(input.topicKey);
+  const plaintext = padSpaces(new TextEncoder().encode(input.receipt), undefined, SMALL_PADDING_LENGTHS);
+  const sealed = await sealAesGcm({
+    plaintext,
+    key,
+    associatedData: new TextEncoder().encode(mailReceiptAssociatedData(input)),
+  });
+  return encodeBase64(sealed);
+}
+
+export async function openMailReceipt(input: {
+  sealed: string;
+  topicKey: Uint8Array;
+  topic: string;
+  side?: string;
+  member: string;
+  version: number;
+}): Promise<string> {
+  if (!Number.isSafeInteger(input.version) || input.version < 1) {
+    throw new Error("Ungültige Receipt-Version.");
+  }
+  const key = await deriveMailReceiptKey(input.topicKey);
+  const plaintext = await openAesGcm({
+    sealed: decodeBase64(input.sealed),
+    key,
+    associatedData: new TextEncoder().encode(mailReceiptAssociatedData(input)),
+  });
+  return new TextDecoder().decode(trimSpaces(plaintext));
+}
+
+export function mailReceiptAssociatedData(input: {
+  topic: string;
+  side?: string;
+  member: string;
+  version: number;
+}): string {
+  return `${bareJid(input.topic)}|${input.side ?? ""}|${bareJid(input.member)}|${input.version}`;
 }
 
 function encodeTlsVector(value: Uint8Array): Uint8Array {

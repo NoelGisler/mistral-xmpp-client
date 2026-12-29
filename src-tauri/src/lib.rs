@@ -8,9 +8,9 @@ use std::{
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use tauri::Manager;
 use xmpp_core::{
-    autodetect, CommitData, DetectedConnection, DeviceIdentity, DirectTlsManager,
-    DirectTlsReadResult, GroupData, IdentityStore, KeyPackageData, MlsEngine, PendingLinkData,
-    ProcessedData,
+    autodetect, decrypt_backup, encrypt_backup, CommitData, DetectedConnection, DeviceIdentity,
+    DirectTlsManager, DirectTlsReadResult, GroupData, IdentityStore, KeyPackageData, MlsEngine,
+    PendingLinkData, ProcessedData,
 };
 
 struct AppState {
@@ -94,6 +94,9 @@ pub fn run() {
             app_data_load,
             app_data_save,
             app_data_delete,
+            app_data_list,
+            backup_encrypt,
+            backup_decrypt,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -690,6 +693,29 @@ fn app_data_delete(
     data_key: String,
 ) -> Result<bool, String> {
     with_mls(&state, |mls| mls.identities().delete_app_data(&account, &data_key))
+}
+
+#[tauri::command]
+fn app_data_list(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    prefix: String,
+) -> Result<Vec<(String, String)>, String> {
+    with_mls(&state, |mls| mls.identities().list_app_data(&account, &prefix))
+}
+
+#[tauri::command]
+fn backup_encrypt(plaintext: String, passphrase: String) -> Result<String, String> {
+    let plaintext = decode_base64(&plaintext)?;
+    let encrypted = encrypt_backup(&plaintext, &passphrase).map_err(error_string)?;
+    Ok(BASE64.encode(encrypted))
+}
+
+#[tauri::command]
+fn backup_decrypt(encrypted: String, passphrase: String) -> Result<String, String> {
+    let encrypted = decode_base64(&encrypted)?;
+    let plaintext = decrypt_backup(&encrypted, &passphrase).map_err(error_string)?;
+    Ok(BASE64.encode(plaintext))
 }
 
 fn with_mls<T>(
