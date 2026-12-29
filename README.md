@@ -106,7 +106,7 @@ npm run tauri dev
 
 Aktueller Stand:
 
-- `npm test`: **76 Tests bestanden**, einschließlich Transportauswahl über den echten xmpp.js-Connect-Pfad, SRV-Autodetect, MLS-Geräteregistrierung, Device-Linking, Reset-Abläufen, Mail-Krypto (AES-GCM, AES-KW, JWS/Ed25519, HKDF-Testvektoren), Receipt-Regeln, Space-Routing, Replay-Ablehnung und Logging-Schutzregeln.
+- `npm test`: **90 Tests bestanden**, einschließlich Transportauswahl über den echten xmpp.js-Connect-Pfad, SRV-Autodetect, MLS-Geräteregistrierung, Device-Linking, Reset-Abläufen, Mail-Krypto (AES-GCM, AES-KW, JWS/Ed25519, HKDF-Testvektoren), Mail-Protokollflows (Prepare/Post/Wanted/Supply/Topic-Keys), Receipt-Regeln, Space-Routing, Replay-Ablehnung und Logging-Schutzregeln.
 - Rust-Core: **22 Tests bestanden** mit echten OpenMLS-Operationen, Zwei-Geräte-Linking, transaktionalem Reset, Mail-State-Persistenz und SRV-Auswahl-/Fallback-Tests.
 - `npm run build`: TypeScript und Vite-Produktionsbuild bestanden.
 
@@ -127,7 +127,7 @@ Android benötigt Java, Android Studio und das Android SDK. iOS benötigt macOS 
 - **Calls:** One-on-One Calls 0.0.2 und Group Calls 0.0.4 aus demselben Dokumentordner sind noch nicht implementiert.
 - **Mail-Attachments und große Letters:** HTTP File Upload (XEP-0363), externe Data-URLs, sichere PDF-Darstellung und Attachments sind nicht implementiert. Letters über 64 KiB werden ausdrücklich abgelehnt statt falsch übertragen.
 - **Mail-Komfort und Administration:** vollständiges GFM-Rendering, Forwarding, Ask-/Inbox-Sortierung, Stranger-Acceptance und rosterabhängige Receipts, Labels, Suche, Leave/Block/Settings, bestätigtes Reopen, Address-Taken-Retry und der vollständige Members-Changed-Workflow fehlen.
-- **Mail-History und Keys:** Resealing/Supplying, vollständige Gap-Wiederherstellung über alle Pages, Private Data, Zertifikatsverifikation und Key-Change-Bestätigung in der UI, Key Replacement, Mail/Chat-Key-Linking sowie vollständige Korrektur-History und Side-Letter-Compose fehlen. Mehrere gleichzeitige Add-Änderungen werden abgelehnt.
+- **Mail-History und Keys:** Resealing (§9.7), Supplying (§9.8) und Wanted (§9.9) sind implementiert; externe Commits für den MLS-Beitritt (`join='true'`), vollständige Gap-Wiederherstellung über alle Pages, Private Data (§6.6), Zertifikatsverifikation und Key-Change-Bestätigung in der UI, Key Replacement, Mail/Chat-Key-Linking sowie vollständige Korrektur-History und Side-Letter-Compose fehlen.
 - **Offline-Mail:** ein persistenter Outbox-Versand und eine vollständige lokale, durchsuchbare Letter-Datenbank sind nicht implementiert.
 - **Spaces-Verwaltung:** Einladungen annehmen/ablehnen, Join-Links, Leave, Member-/Rollen-/Channel-Verwaltung, vollständige inkrementelle State-Changes und der automatische Abgleich privater Audiences mit MLS-Bäumen fehlen.
 - **Recovery und Devices:** numerisches Device-Linking und Identitäts-Reset sind implementiert; MLS-Recovery-Backup, QR-Scanning, `<identity-secret/>`-Sharing und der vollständige KeyPackage-Lebenszyklus sind nicht abgeschlossen. Die SQLite-App-Datenbank ersetzt kein Betriebssystem-Secure-Storage/Stronghold; der Schutz ruhender Schlüssel hängt daher auch vom Betriebssystem und App-Sandboxing ab.
