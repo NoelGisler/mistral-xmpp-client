@@ -80,6 +80,9 @@ pub fn run() {
             mls_group_state,
             mls_create_mail_group,
             mls_export_topic_key,
+            mls_export_pending_topic_key,
+            mls_store_proposal,
+            mls_mail_create_group_info,
             mls_create_mail_certificate,
             mls_identity_public_key,
             mail_key_load,
@@ -525,6 +528,40 @@ fn mls_export_topic_key(
     conversation_jid: String,
 ) -> Result<String, String> {
     with_mls(&state, |mls| mls.export_topic_key(&account, &conversation_jid))
+}
+
+#[tauri::command]
+fn mls_export_pending_topic_key(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    conversation_jid: String,
+) -> Result<String, String> {
+    with_mls(&state, |mls| {
+        mls.export_pending_topic_key(&account, &conversation_jid)
+    })
+}
+
+#[tauri::command]
+fn mls_store_proposal(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    conversation_jid: String,
+    proposal: String,
+) -> Result<(), String> {
+    with_mls(&state, |mls| {
+        mls.store_proposal(&account, &conversation_jid, &proposal)
+    })
+}
+
+#[tauri::command]
+fn mls_mail_create_group_info(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    conversation_jid: String,
+) -> Result<String, String> {
+    with_mls(&state, |mls| {
+        mls.mail_create_group_info(&account, &conversation_jid)
+    })
 }
 
 #[tauri::command]

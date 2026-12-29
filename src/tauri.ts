@@ -152,6 +152,12 @@ export const native = {
     nativeInvoke<GroupData>("mls_create_mail_group", { account, conversationJid, groupId }),
   mlsExportTopicKey: (account: string, conversationJid: string) =>
     nativeInvoke<string>("mls_export_topic_key", { account, conversationJid }),
+  mlsExportPendingTopicKey: (account: string, conversationJid: string) =>
+    nativeInvoke<string>("mls_export_pending_topic_key", { account, conversationJid }),
+  mlsStoreProposal: (account: string, conversationJid: string, proposal: string) =>
+    nativeInvoke<void>("mls_store_proposal", { account, conversationJid, proposal }),
+  mlsMailCreateGroupInfo: (account: string, conversationJid: string) =>
+    nativeInvoke<string>("mls_mail_create_group_info", { account, conversationJid }),
   mlsCreateMailCertificate: (account: string, mailSignatureKey: string, notBefore: number) =>
     nativeInvoke<string>("mls_create_mail_certificate", { account, mailSignatureKey, notBefore }),
   mlsIdentityPublicKey: (account: string) =>

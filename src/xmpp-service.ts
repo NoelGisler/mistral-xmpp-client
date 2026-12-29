@@ -1404,32 +1404,45 @@ export class XmppService {
       },
       emitMessage: (message) => this.emitMessage(message),
       emitError: (message) => this.emitError(message),
-      mlsExportTopicKey: (conversationJid) =>
-        native.mlsExportTopicKey(this.account, conversationJid),
-      mlsEnsureGroup: async (conversationJid, _memberJids) => {
-        const existing = await native.mlsGroupState(this.account, conversationJid).catch(() => null);
-        if (existing) return { groupId: existing.group_id, epoch: existing.epoch };
-        const groupId = encodeBase64(crypto.getRandomValues(new Uint8Array(16)));
-        const created = await native.mlsCreateMailGroup(this.account, conversationJid, groupId);
+      mlsGroupState: async (conversationJid) => {
+        const state = await native.mlsGroupState(this.account, conversationJid).catch(() => null);
+        if (!state) return null;
+        return { groupId: state.group_id, epoch: state.epoch, groupInfo: state.group_info };
+      },
+      mlsCreateFromParameters: async (conversationJid, groupIdB64, extensionsB64) => {
+        const created = await native.mlsCreateGroup(
+          this.account,
+          conversationJid,
+          groupIdB64,
+          extensionsB64,
+          null,
+        );
         return { groupId: created.group_id, epoch: created.epoch };
       },
-      mlsPrepareCommit: async (conversationJid) => {
-        const hasPending = await native.mlsHasPendingProposals(this.account, conversationJid).catch(() => false);
-        if (!hasPending) return null;
-        const commit = await native.mlsCommitPending(this.account, conversationJid);
-        const commitEl = buildCommit({
-          epoch: commit.epoch - 1,
-          handshake: commit.commit,
-          welcome: commit.welcome,
-          groupInfo: commit.group_info,
-        });
-        const state = await native.mlsGroupState(this.account, conversationJid).catch(() => null);
+      mlsStoreProposal: (conversationJid, proposalB64) =>
+        native.mlsStoreProposal(this.account, conversationJid, proposalB64),
+      mlsCommitPending: async (conversationJid) => {
+        const data = await native.mlsCommitPending(this.account, conversationJid);
         return {
-          commit: commitEl,
-          groupId: state?.group_id ?? "",
-          epoch: commit.epoch,
+          commit: data.commit,
+          welcome: data.welcome,
+          groupInfo: data.group_info,
+          epoch: data.epoch,
         };
       },
+      mlsExportTopicKey: (conversationJid) =>
+        native.mlsExportTopicKey(this.account, conversationJid),
+      mlsExportPendingTopicKey: (conversationJid) =>
+        native.mlsExportPendingTopicKey(this.account, conversationJid),
+      mlsConfirmCommit: async (conversationJid, epoch) => {
+        await native.mlsConfirmCommit(this.account, conversationJid, epoch);
+      },
+      mlsAbortPendingCommit: (conversationJid) =>
+        native.mlsAbortPendingCommit(this.account, conversationJid),
+      mlsHasPendingProposals: (conversationJid) =>
+        native.mlsHasPendingProposals(this.account, conversationJid),
+      mlsMailCreateGroupInfo: (conversationJid) =>
+        native.mlsMailCreateGroupInfo(this.account, conversationJid),
       createMailCertificate: async (mailSignatureKey, notBefore) => {
         const encoded = await native.mlsCreateMailCertificate(
           this.account,
@@ -1441,11 +1454,7 @@ export class XmppService {
       deviceId: async () => {
         const identity = await native.mlsIdentity(this.account);
         if (!identity) throw new Error("MLS-Identität fehlt.");
-        const bytes = new Uint8Array(identity.device_id.length / 2);
-        for (let i = 0; i < bytes.length; i += 1) {
-          bytes[i] = parseInt(identity.device_id.slice(i * 2, i * 2 + 2), 16);
-        }
-        return bytes;
+        return identity.device_id;
       },
     });
   }

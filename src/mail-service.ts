@@ -17,24 +17,19 @@ import {
   buildPosition,
   buildPost,
   buildPrepare,
-  buildPrivateGet,
-  buildPrivateStore,
   buildSigningKeysGet,
   buildSupply,
-  buildTopicKeysGet,
   buildTopicKeysStore,
   buildWanted,
   MAIL_NAMESPACE,
   MLS_NAMESPACE,
   parseContent,
-  parseLimits,
   parseMailbox,
   parseMailEntry,
   parseMailKey,
   parsePosted,
   parsePrepared,
   parseSigningKeys,
-  parseTopicKeys,
   parseLetter,
   randomSideId,
   randomTopicJid,
@@ -49,12 +44,10 @@ import {
 import {
   decodeAndVerifyMailCertificate,
   deriveMailKeyWrappingKey,
-  deriveMailPrivateDataKey,
   encodeMailCertificate,
   generateMailKey,
   generateMailSignatureKey,
   generateRandomBytes,
-  hkdfSha256,
   importMailSignatureKey,
   importMailSignaturePublicKey,
   openAesGcm,
@@ -96,11 +89,18 @@ export interface MailServiceHooks {
   iq(type: "get" | "set", child: Element, to?: string): Promise<Element>;
   emitMessage(message: IncomingMessage): void;
   emitError(message: string): void;
+  mlsGroupState(conversationJid: string): Promise<{ groupId: string; epoch: number; groupInfo: string } | null>;
+  mlsCreateFromParameters(conversationJid: string, groupIdB64: string, extensionsB64: string): Promise<{ groupId: string; epoch: number }>;
+  mlsStoreProposal(conversationJid: string, proposalB64: string): Promise<void>;
+  mlsCommitPending(conversationJid: string): Promise<{ commit: string; welcome: string | null; groupInfo: string | null; epoch: number }>;
   mlsExportTopicKey(conversationJid: string): Promise<string>;
-  mlsEnsureGroup(conversationJid: string, memberJids: string[]): Promise<{ groupId: string; epoch: number }>;
-  mlsPrepareCommit(conversationJid: string): Promise<{ commit: Element; groupId: string; epoch: number } | null>;
+  mlsExportPendingTopicKey(conversationJid: string): Promise<string>;
+  mlsConfirmCommit(conversationJid: string, epoch: number): Promise<void>;
+  mlsAbortPendingCommit(conversationJid: string): Promise<void>;
+  mlsHasPendingProposals(conversationJid: string): Promise<boolean>;
+  mlsMailCreateGroupInfo(conversationJid: string): Promise<string>;
   createMailCertificate(mailSignatureKey: Uint8Array, notBefore: number): Promise<Uint8Array>;
-  deviceId(): Promise<Uint8Array>;
+  deviceId(): Promise<string>;
 }
 
 export interface MailSetupChallenge {
@@ -241,6 +241,10 @@ export class MailService {
   }
 
   async send(input: SendMessageInput): Promise<ChatMessage> {
+    return this.sendWithRetry(input, 0);
+  }
+
+  private async sendWithRetry(input: SendMessageInput, attempt: number): Promise<ChatMessage> {
     const state = this.requireState();
     const normalized = normalizeSendMessageInput(input);
     const account = this.hooks.account();
@@ -248,7 +252,9 @@ export class MailService {
     const existing = normalized.to ? this.topics.get(makeTopicKey(normalized.to)) : undefined;
     const topic = normalized.to || randomTopicJid(normalized.mailService || await this.discoverMailService());
     const start = !normalized.to;
-    const recipients = start
+    const side = (normalized as { side?: string }).side;
+    const conversationJid = side ? `${topic}/${side}` : topic;
+    let recipients = start
       ? [account, ...(normalized.recipients ?? []).filter((jid) => jid !== account)]
       : existing?.members.map((member) => member.jid) ?? [];
     if (recipients.length === 0) {
@@ -258,13 +264,94 @@ export class MailService {
     const subject = start ? normalized.subject! : existing?.subject ?? normalized.subject;
     if (!subject) throw new Error("Der Betreff des Mail Topics ist unbekannt.");
 
-    const groupId = existing?.groupId ?? encodeBase64(generateRandomBytes(16));
-    const side = (normalized as { side?: string }).side;
-    const conversationJid = side ? `${topic}/${side}` : topic;
+    const deviceIdHex = await this.hooks.deviceId();
+    const change = start ? xml("start", { xmlns: MAIL_NAMESPACE }) : undefined;
 
-    await this.hooks.mlsEnsureGroup(conversationJid, recipients);
-    const epoch = existing?.epoch ?? 0;
-    const topicKey = await this.deriveAndStoreTopicKey(conversationJid, topic, side, groupId, epoch, state);
+    const localState = await this.hooks.mlsGroupState(conversationJid);
+    const prepare = buildPrepare({
+      deviceId: deviceIdHex,
+      change,
+      recipients,
+      groupId: localState?.groupId,
+      epoch: localState?.epoch,
+      side,
+    });
+    const prepareResponse = await this.hooks.iq("set", prepare, topic);
+    const prepared = parsePrepared(prepareResponse);
+
+    if (prepared.refused.length > 0) {
+      recipients = recipients.filter((jid) => !prepared.refused.includes(jid));
+      if (recipients.length === 0) throw new Error("Alle Empfänger haben die Einladung abgelehnt.");
+      this.hooks.emitError(`Nicht hinzufügbar: ${prepared.refused.join(", ")}`);
+      if (attempt < 2) return this.sendWithRetry({ ...input, recipients }, attempt + 1);
+    }
+    if (prepared.noDevice.length > 0) {
+      this.hooks.emitError(`Noch kein Gerät erreichbar: ${prepared.noDevice.join(", ")}`);
+    }
+
+    let createElement: Element | undefined;
+    let groupId = localState?.groupId ?? "";
+    let baseEpoch = localState?.epoch ?? 0;
+
+    if (prepared.parameters) {
+      const params = prepared.parameters;
+      const serverGroupId = params.attrs["group-id"];
+      const extensions = params.getChildText("extensions", MLS_NAMESPACE);
+      if (!serverGroupId || !extensions) throw new Error("MLS-Parameter unvollständig.");
+      if (params.attrs.suite !== "0x0001") throw new Error("Nicht unterstützte Ciphersuite.");
+      await this.hooks.mlsCreateFromParameters(conversationJid, serverGroupId, extensions);
+      const groupInfo = await this.hooks.mlsMailCreateGroupInfo(conversationJid);
+      createElement = xml("create", { xmlns: MLS_NAMESPACE },
+        xml("group-info", {}, groupInfo),
+      );
+      groupId = serverGroupId;
+      baseEpoch = 0;
+    }
+
+    if (prepared.join) {
+      throw new Error("MLS-Beitritt über External Commit ist noch nicht implementiert.");
+    }
+
+    for (const commitEl of prepared.commits) {
+      const handshake = commitEl.getChildText("handshake", MLS_NAMESPACE);
+      if (handshake) {
+        await this.hooks.mlsStoreProposal(conversationJid, handshake).catch(() => undefined);
+      }
+    }
+
+    let commitElement: Element | undefined;
+    let letterEpoch = baseEpoch;
+    let topicKeyB64: string;
+    let hasPendingCommit = false;
+
+    if (prepared.proposals) {
+      const proposalEls = prepared.proposals.getChildren("proposal", MLS_NAMESPACE);
+      for (const proposalEl of proposalEls) {
+        const proposalB64 = proposalEl.getText().trim();
+        if (proposalB64) await this.hooks.mlsStoreProposal(conversationJid, proposalB64);
+      }
+    }
+
+    if (await this.hooks.mlsHasPendingProposals(conversationJid)) {
+      const commitData = await this.hooks.mlsCommitPending(conversationJid);
+      hasPendingCommit = true;
+      letterEpoch = commitData.epoch;
+      topicKeyB64 = await this.hooks.mlsExportPendingTopicKey(conversationJid);
+      commitElement = xml("commit", {
+        xmlns: MLS_NAMESPACE,
+        epoch: String(commitData.epoch - 1),
+      },
+        xml("handshake", {}, commitData.commit),
+        ...(commitData.welcome ? [xml("welcome-message", {}, commitData.welcome)] : []),
+        ...(commitData.groupInfo ? [xml("group-info", {}, commitData.groupInfo)] : []),
+      );
+    } else {
+      topicKeyB64 = await this.hooks.mlsExportTopicKey(conversationJid);
+      letterEpoch = baseEpoch;
+    }
+
+    const topicKey = decodeBase64(topicKeyB64);
+    this.topicKeys.set(makeTopicKey(topic, side, groupId, letterEpoch), topicKey);
 
     const contentEl = buildContent({ from: account, sent, text: normalized.body });
     const contentPayload = new TextEncoder().encode(contentEl.toString());
@@ -278,7 +365,6 @@ export class MailService {
       privateKey: state.mailSignatureKey.privateKey,
     });
 
-    const change = start ? xml("start", { xmlns: MAIL_NAMESPACE }) : undefined;
     const letterEl = buildLetter({
       topic,
       sent,
@@ -306,26 +392,49 @@ export class MailService {
     const wrappedLetterKey = await wrapKeyAesKw({ keyToWrap: letterKey, wrappingKey: topicKey });
     const keyHash = encodeBase64(await sha256(letterKey));
 
-    const commitData = await this.hooks.mlsPrepareCommit(conversationJid);
     const post = buildPost({
       groupId,
-      epoch: commitData?.epoch ?? epoch + 1,
+      epoch: letterEpoch,
       change,
       recipients,
       data: encodeBase64(sealed),
       dataKey: encodeBase64(wrappedLetterKey),
       dataKeyHash: keyHash,
       side,
-      commit: commitData?.commit,
+      create: createElement,
+      commit: commitElement,
     });
 
-    const response = await this.hooks.iq("set", post, topic);
+    let response: Element;
+    try {
+      response = await this.hooks.iq("set", post, topic);
+    } catch (error) {
+      if (hasPendingCommit) await this.hooks.mlsAbortPendingCommit(conversationJid).catch(() => undefined);
+      this.topicKeys.delete(makeTopicKey(topic, side, groupId, letterEpoch));
+      const msg = errorMessage(error);
+      if ((msg.includes("stale-epoch") || msg.includes("proposals-pending")) && attempt < 2) {
+        return this.sendWithRetry(input, attempt + 1);
+      }
+      throw error;
+    }
+
+    if (hasPendingCommit) {
+      await this.hooks.mlsConfirmCommit(conversationJid, letterEpoch);
+    }
+
     const posted = parsePosted(response);
+    if (posted.historyMissing.length > 0) {
+      await this.supplyEntries(topic, posted.historyMissing).catch((error: unknown) =>
+        this.hooks.emitError(errorMessage(error)),
+      );
+    }
     if (!posted.entry) throw new Error("Post-Antwort ohne Entry.");
     const entry = await parseMailEntry(posted.entry, topic);
     await this.verifyRecordSignature(entry);
     const parsedLetter = parseLetter(letterEl.toString());
     validateRecordLetter(entry, parsedLetter);
+
+    await this.storeTopicKeyRemote(topic, side, groupId, letterEpoch, topicKey, state);
 
     this.processed.set(entry.record.id, { entry, letter: parsedLetter, gap: false, letterKey });
     this.advanceTopic(entry.record.id);
@@ -354,7 +463,7 @@ export class MailService {
     if (stanza.getChild("positions", MAIL_NAMESPACE)) return true;
     const wanted = stanza.getChild("wanted", MAIL_NAMESPACE);
     if (wanted) {
-      await this.handleWanted(wanted);
+      await this.handleWanted(wanted, stanza.attrs.from ?? "");
       return true;
     }
     return false;
@@ -442,12 +551,29 @@ export class MailService {
 
     let letter: MailLetter | undefined;
     let letterKey: Uint8Array | undefined;
+    let missingTopicKey = false;
     if (entry.data && entry.record.data) {
       const opened = await this.openLetter(entry, state);
       if (opened) {
         letter = opened.letter;
         letterKey = opened.letterKey;
+      } else if (entry.record.groupId && entry.record.epoch !== undefined) {
+        const tkKey = makeTopicKey(entry.record.topic, entry.record.side, entry.record.groupId, entry.record.epoch);
+        if (!this.topicKeys.has(tkKey)) missingTopicKey = true;
       }
+    }
+
+    if (missingTopicKey && !gap && !stranger) {
+      this.requestMissingKeys(entry.record.topic, [entry.record.id], entry.record.side)
+        .catch(() => undefined);
+    }
+
+    if (letter?.topicKeys && letter.topicKeys.length > 0) {
+      await this.storeReceivedTopicKeys(entry, letter, state);
+      this.emitted.add(entry.record.id);
+      this.processed.set(entry.record.id, { entry, letter, gap, letterKey });
+      this.advanceTopic(entry.record.id);
+      return;
     }
 
     if (letter?.content) {
@@ -518,7 +644,11 @@ export class MailService {
       from: entry.record.author ?? entry.record.topic,
       to: entry.record.topic,
       type: "normal",
-      body: entry.record.change ? `Topic geändert: ${entry.record.change.getName()}` : "Topic-Eintrag ohne Letter.",
+      body: missingTopicKey
+        ? "Dieser Letter kann noch nicht geöffnet werden; der Topic Key wird angefragt."
+        : entry.record.change
+          ? `Topic geändert: ${entry.record.change.getName()}`
+          : "Topic-Eintrag ohne Letter.",
       timestamp: entry.record.received,
       kind: "mail",
       topicJid: entry.record.topic,
@@ -622,27 +752,20 @@ export class MailService {
     return { payload: result.payload, cert };
   }
 
-  private async deriveAndStoreTopicKey(
-    conversationJid: string,
+  private async storeTopicKeyRemote(
     topic: string,
     side: string | undefined,
     groupId: string,
     epoch: number,
+    topicKey: Uint8Array,
     state: StoredMailState,
-  ): Promise<Uint8Array> {
-    const key = makeTopicKey(topic, side, groupId, epoch);
-    const existing = this.topicKeys.get(key);
-    if (existing) return existing;
-    const exported = await this.hooks.mlsExportTopicKey(conversationJid);
-    const topicKeyBytes = decodeBase64(exported);
-    this.topicKeys.set(key, topicKeyBytes);
+  ): Promise<void> {
     const wrappingKey = await deriveMailKeyWrappingKey(state.mailKey);
-    const wrapped = await wrapKeyAesKw({ keyToWrap: topicKeyBytes, wrappingKey });
+    const wrapped = await wrapKeyAesKw({ keyToWrap: topicKey, wrappingKey });
     await this.hooks.iq("set", buildTopicKeysStore({
       mailKeyId: state.mailKeyId,
       keys: [{ topic, side, groupId, epoch, wrapped: encodeBase64(wrapped) }],
     })).catch((error: unknown) => this.hooks.emitError(errorMessage(error)));
-    return topicKeyBytes;
   }
 
   private async storeTopicKeyFromEntry(entry: MailEntry, state: StoredMailState): Promise<void> {
@@ -664,6 +787,57 @@ export class MailService {
     } catch {
       return null;
     }
+  }
+
+  private async storeReceivedTopicKeys(
+    entry: MailEntry,
+    letter: MailLetter,
+    state: StoredMailState,
+  ): Promise<void> {
+    if (!letter.topicKeys) return;
+    const account = this.hooks.account();
+    if (!letter.recipients.includes(account)) return;
+    const targetSide = letter.topicKeys[0]?.side;
+    for (const tk of letter.topicKeys) {
+      const keyBytes = decodeBase64(tk.key);
+      if (keyBytes.length !== 32) continue;
+      const storeKey = makeTopicKey(entry.record.topic, targetSide, tk.groupId, tk.epoch);
+      if (this.topicKeys.has(storeKey)) continue;
+      let opensSomething = false;
+      for (const [, processed] of this.processed) {
+        const record = processed.entry.record;
+        if (record.topic !== entry.record.topic || record.side !== targetSide) continue;
+        if (record.groupId !== tk.groupId || record.epoch !== tk.epoch) continue;
+        if (!record.data || !processed.entry.data) continue;
+        try {
+          const wrappedKey = decodeBase64(record.data.key);
+          const letterKey = await unwrapKeyAesKw({ wrappedKey, wrappingKey: keyBytes });
+          if (equalBytes(await sha256(letterKey), decodeBase64(record.data.keyHash))) {
+            opensSomething = true;
+            break;
+          }
+        } catch {
+        }
+      }
+      if (!opensSomething) continue;
+      this.topicKeys.set(storeKey, keyBytes);
+      await this.storeTopicKeyRemote(
+        entry.record.topic,
+        targetSide,
+        tk.groupId,
+        tk.epoch,
+        keyBytes,
+        state,
+      );
+    }
+  }
+
+  async requestMissingKeys(topic: string, entryIds: string[], side?: string): Promise<void> {
+    this.requireState();
+    if (entryIds.length === 0 || entryIds.length > 100) {
+      throw new Error("Wanted benötigt zwischen 1 und 100 Entries.");
+    }
+    await this.hooks.iq("set", buildWanted({ entries: entryIds, side }), bareJid(topic));
   }
 
   private async sendDelivered(
@@ -721,23 +895,192 @@ export class MailService {
     for (const entry of entries) await this.processEntry(entry, topic);
   }
 
-  private async handleWanted(wanted: Element): Promise<void> {
+  private async handleWanted(wanted: Element, from: string): Promise<void> {
     const jid = wanted.attrs.jid;
     if (!jid) return;
+    const account = this.hooks.account();
+    if (bareJid(jid) === account) return;
     const missing = wanted.getChildren("missing", MAIL_NAMESPACE)
       .map((m) => m.attrs.entry ?? "")
       .filter(Boolean);
     if (missing.length === 0) return;
     const side = wanted.attrs.side;
-    const entries: string[] = [];
+
+    const firstProcessed = this.processed.get(missing[0]);
+    if (!firstProcessed) return;
+    const topic = firstProcessed.entry.record.topic;
+    if (bareJid(from) !== bareJid(topic)) return;
+
+    const keysToShare: { groupId: string; epoch: number; key: Uint8Array }[] = [];
+    const lettersToSupply: string[] = [];
+
     for (const entryId of missing.slice(0, 100)) {
-      if (this.processed.has(entryId)) entries.push(entryId);
+      const processed = this.processed.get(entryId);
+      if (!processed) continue;
+      const record = processed.entry.record;
+      if (record.topic !== topic || record.side !== side) continue;
+      if (!processed.entry.data) {
+        lettersToSupply.push(entryId);
+        continue;
+      }
+      if (record.groupId && record.epoch !== undefined) {
+        const tkKey = makeTopicKey(topic, side, record.groupId, record.epoch);
+        const topicKey = this.topicKeys.get(tkKey);
+        if (topicKey && !keysToShare.some((k) => k.groupId === record.groupId && k.epoch === record.epoch)) {
+          keysToShare.push({ groupId: record.groupId, epoch: record.epoch, key: topicKey });
+        }
+      }
     }
-    if (entries.length === 0) return;
-    const topic = this.processed.get(entries[0])?.entry.record.topic;
-    if (!topic) return;
-    await this.hooks.iq("set", buildWanted({ entries, side }), topic)
-      .catch((error: unknown) => this.hooks.emitError(errorMessage(error)));
+
+    if (lettersToSupply.length > 0) {
+      await this.supplyEntries(topic, lettersToSupply).catch((error: unknown) =>
+        this.hooks.emitError(errorMessage(error)),
+      );
+    }
+
+    if (keysToShare.length > 0) {
+      const delay = Math.floor(Math.random() * 60_000);
+      setTimeout(() => {
+        this.resealTopicKeys(topic, bareJid(jid), keysToShare, side).catch((error: unknown) =>
+          this.hooks.emitError(errorMessage(error)),
+        );
+      }, delay);
+    }
+  }
+
+  async resealTopicKeys(
+    topic: string,
+    recipientJid: string,
+    keys: { groupId: string; epoch: number; key: Uint8Array }[],
+    side?: string,
+  ): Promise<void> {
+    const state = this.requireState();
+    const account = this.hooks.account();
+    const sent = new Date().toISOString();
+    const resealSide = randomSideId();
+    const conversationJid = `${topic}/${resealSide}`;
+    const recipients = [account, bareJid(recipientJid)];
+
+    const deviceIdHex = await this.hooks.deviceId();
+    const prepare = buildPrepare({
+      deviceId: deviceIdHex,
+      change: xml("start", { xmlns: MAIL_NAMESPACE }),
+      recipients,
+      side: resealSide,
+    });
+    const prepareResponse = await this.hooks.iq("set", prepare, topic);
+    const prepared = parsePrepared(prepareResponse);
+
+    let createElement: Element | undefined;
+    let groupId = "";
+    let letterEpoch = 0;
+
+    if (prepared.parameters) {
+      const params = prepared.parameters;
+      const serverGroupId = params.attrs["group-id"];
+      const extensions = params.getChildText("extensions", MLS_NAMESPACE);
+      if (!serverGroupId || !extensions) throw new Error("MLS-Parameter unvollständig.");
+      await this.hooks.mlsCreateFromParameters(conversationJid, serverGroupId, extensions);
+      const groupInfo = await this.hooks.mlsMailCreateGroupInfo(conversationJid);
+      createElement = xml("create", { xmlns: MLS_NAMESPACE },
+        xml("group-info", {}, groupInfo),
+      );
+      groupId = serverGroupId;
+    } else {
+      const localState = await this.hooks.mlsGroupState(conversationJid);
+      if (!localState) throw new Error("Keine MLS-Gruppe für Reseal-Side-Thread.");
+      groupId = localState.groupId;
+      letterEpoch = localState.epoch;
+    }
+
+    let commitElement: Element | undefined;
+    let topicKeyB64: string;
+    let hasPendingCommit = false;
+
+    if (prepared.proposals) {
+      for (const proposalEl of prepared.proposals.getChildren("proposal", MLS_NAMESPACE)) {
+        const proposalB64 = proposalEl.getText().trim();
+        if (proposalB64) await this.hooks.mlsStoreProposal(conversationJid, proposalB64);
+      }
+    }
+
+    if (await this.hooks.mlsHasPendingProposals(conversationJid)) {
+      const commitData = await this.hooks.mlsCommitPending(conversationJid);
+      hasPendingCommit = true;
+      letterEpoch = commitData.epoch;
+      topicKeyB64 = await this.hooks.mlsExportPendingTopicKey(conversationJid);
+      commitElement = xml("commit", {
+        xmlns: MLS_NAMESPACE,
+        epoch: String(commitData.epoch - 1),
+      },
+        xml("handshake", {}, commitData.commit),
+        ...(commitData.welcome ? [xml("welcome-message", {}, commitData.welcome)] : []),
+        ...(commitData.groupInfo ? [xml("group-info", {}, commitData.groupInfo)] : []),
+      );
+    } else {
+      topicKeyB64 = await this.hooks.mlsExportTopicKey(conversationJid);
+    }
+
+    const threadTopicKey = decodeBase64(topicKeyB64);
+
+    const topicKeysEl = xml("topic-keys", { xmlns: MAIL_NAMESPACE },
+      ...keys.slice(0, 500).map((k) =>
+        xml("topic-key", {
+          "group-id": k.groupId,
+          epoch: String(k.epoch),
+        }, encodeBase64(k.key)),
+      ),
+    );
+
+    const letterEl = xml("letter", {
+      xmlns: MAIL_NAMESPACE,
+      topic: bareJid(topic),
+      side: resealSide,
+      sent,
+    },
+      xml("start", { xmlns: MAIL_NAMESPACE }),
+      topicKeysEl,
+      ...recipients.map((jid) => xml("to", { jid })),
+    );
+    const letterPayload = new TextEncoder().encode(letterEl.toString());
+    const letterJws = await signJws({
+      payload: letterPayload,
+      header: {
+        alg: "Ed25519",
+        typ: "xmpp-mail-letter",
+        cert: base64url(encodeMailCertificate(state.mailCertificate)),
+      },
+      privateKey: state.mailSignatureKey.privateKey,
+    });
+
+    const paddedLetter = padTo2048(new TextEncoder().encode(letterJws));
+    const letterKey = generateRandomBytes(32);
+    const sealed = await sealAesGcm({ plaintext: paddedLetter, key: letterKey });
+    const wrappedLetterKey = await wrapKeyAesKw({ keyToWrap: letterKey, wrappingKey: threadTopicKey });
+    const keyHash = encodeBase64(await sha256(letterKey));
+
+    const post = buildPost({
+      groupId,
+      epoch: letterEpoch,
+      change: xml("start", { xmlns: MAIL_NAMESPACE }),
+      recipients,
+      data: encodeBase64(sealed),
+      dataKey: encodeBase64(wrappedLetterKey),
+      dataKeyHash: keyHash,
+      side: resealSide,
+      create: createElement,
+      commit: commitElement,
+    });
+
+    try {
+      await this.hooks.iq("set", post, topic);
+    } catch (error) {
+      if (hasPendingCommit) await this.hooks.mlsAbortPendingCommit(conversationJid).catch(() => undefined);
+      throw error;
+    }
+    if (hasPendingCommit) {
+      await this.hooks.mlsConfirmCommit(conversationJid, letterEpoch);
+    }
   }
 
   private async getServiceSigningKey(service: string, jws: string): Promise<CryptoKey | null> {
@@ -769,7 +1112,6 @@ export class MailService {
   private async createMailState(account: string): Promise<StoredMailState> {
     const { id, key } = generateMailKey();
     const mailSignatureKey = await generateMailSignatureKey();
-    const deviceId = await this.hooks.deviceId();
     const notBefore = Math.floor(Date.now() / 1000);
     const certBytes = await this.hooks.createMailCertificate(mailSignatureKey.publicRaw, notBefore);
     const mailCertificate = await decodeAndVerifyMailCertificate(certBytes, account, new Date(0));

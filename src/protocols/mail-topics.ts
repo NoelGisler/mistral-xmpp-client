@@ -74,6 +74,7 @@ export interface MailLetter {
   reactions?: { target: string; emoji: string };
   ask?: string[];
   origin?: string;
+  topicKeys?: { groupId: string; epoch: number; key: string; side?: string }[];
 }
 
 export interface MailContent {
@@ -291,6 +292,13 @@ export function parseLetter(xmlText: string): MailLetter {
   const changes = element.getChildElements().filter((child) => isChange(child));
   const ask = element.getChildren("ask", MAIL_NAMESPACE).map((a) => bareJid(a.attrs.jid ?? "")).filter(Boolean);
   const origin = element.getChild("origin", MAIL_NAMESPACE)?.attrs.entry;
+  const topicKeysEl = element.getChild("topic-keys", MAIL_NAMESPACE);
+  const topicKeys = topicKeysEl?.getChildren("topic-key", MAIL_NAMESPACE).map((tk) => ({
+    groupId: tk.attrs["group-id"] ?? "",
+    epoch: Number(tk.attrs.epoch ?? 0),
+    key: tk.getText().trim(),
+    side: topicKeysEl.attrs.side,
+  })).filter((tk) => tk.groupId && tk.key);
   return {
     element,
     jws: "",
@@ -309,6 +317,7 @@ export function parseLetter(xmlText: string): MailLetter {
     reactions: reactions && reaction ? { target: reactions.attrs.id ?? "", emoji: reaction } : undefined,
     ask: ask.length > 0 ? ask : undefined,
     origin,
+    topicKeys: topicKeys && topicKeys.length > 0 ? topicKeys : undefined,
   };
 }
 
