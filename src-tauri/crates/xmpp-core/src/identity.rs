@@ -100,6 +100,12 @@ impl IdentityStore {
                 recovery_code TEXT,
                 mailbox_cursor TEXT
             );
+            CREATE TABLE IF NOT EXISTS xmpp_app_data (
+                account TEXT NOT NULL,
+                data_key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                PRIMARY KEY (account, data_key)
+            );
             CREATE TABLE IF NOT EXISTS xmpp_pending_link (
                 account TEXT PRIMARY KEY,
                 device_id BLOB NOT NULL,
@@ -168,6 +174,12 @@ impl IdentityStore {
                 private_key TEXT,
                 recovery_code TEXT,
                 mailbox_cursor TEXT
+            );
+            CREATE TABLE IF NOT EXISTS xmpp_app_data (
+                account TEXT NOT NULL,
+                data_key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                PRIMARY KEY (account, data_key)
             );
             CREATE TABLE IF NOT EXISTS xmpp_pending_link (
                 account TEXT PRIMARY KEY,
@@ -395,6 +407,37 @@ impl IdentityStore {
             .prepare("SELECT mailbox_cursor FROM xmpp_mail_state WHERE account = ?1")?;
         let mut rows = statement.query([account.as_str()])?;
         Ok(rows.next()?.map(|row| row.get(0)).transpose()?)
+    }
+
+    pub fn save_app_data(&self, account: &str, data_key: &str, value: &str) -> Result<()> {
+        let account = normalize_account(account)?;
+        if data_key.is_empty() {
+            bail!("app data key must not be empty");
+        }
+        self.provider.connection().execute(
+            "INSERT INTO xmpp_app_data (account, data_key, value) VALUES (?1, ?2, ?3)
+             ON CONFLICT(account, data_key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![account, data_key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_app_data(&self, account: &str, data_key: &str) -> Result<Option<String>> {
+        let account = normalize_account(account)?;
+        let mut statement = self.provider.connection().prepare(
+            "SELECT value FROM xmpp_app_data WHERE account = ?1 AND data_key = ?2",
+        )?;
+        let mut rows = statement.query(rusqlite::params![account, data_key])?;
+        Ok(rows.next()?.map(|row| row.get(0)).transpose()?)
+    }
+
+    pub fn delete_app_data(&self, account: &str, data_key: &str) -> Result<bool> {
+        let account = normalize_account(account)?;
+        let changed = self.provider.connection().execute(
+            "DELETE FROM xmpp_app_data WHERE account = ?1 AND data_key = ?2",
+            rusqlite::params![account, data_key],
+        )?;
+        Ok(changed > 0)
     }
 
     pub fn signature_key(&self, account: &str) -> Result<SignatureKeyPair> {
@@ -789,5 +832,45 @@ mod tests {
             Some("opaque-cursor")
         );
         assert_eq!(store.load_mail_key("bob@b.example").unwrap(), None);
+    }
+
+    #[test]
+    fn app_data_round_trip_is_per_account() {
+        let store = IdentityStore::in_memory().unwrap();
+        store
+            .save_app_data("Alice@A.Example", "group-info-key:space", "secret")
+            .unwrap();
+        assert_eq!(
+            store
+                .load_app_data("alice@a.example", "group-info-key:space")
+                .unwrap()
+                .as_deref(),
+            Some("secret")
+        );
+        assert_eq!(
+            store
+                .load_app_data("bob@b.example", "group-info-key:space")
+                .unwrap(),
+            None
+        );
+        store
+            .save_app_data("alice@a.example", "group-info-key:space", "updated")
+            .unwrap();
+        assert_eq!(
+            store
+                .load_app_data("alice@a.example", "group-info-key:space")
+                .unwrap()
+                .as_deref(),
+            Some("updated")
+        );
+        assert!(store
+            .delete_app_data("alice@a.example", "group-info-key:space")
+            .unwrap());
+        assert_eq!(
+            store
+                .load_app_data("alice@a.example", "group-info-key:space")
+                .unwrap(),
+            None
+        );
     }
 }

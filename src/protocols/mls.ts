@@ -1,5 +1,5 @@
 import xml, { Element } from "@xmpp/xml";
-import { MLS_NAMESPACE } from "./envelope.js";
+import { MLS_NAMESPACE, SCE_NAMESPACE } from "./envelope.js";
 
 export const MLS_CONTROL_ELEMENTS = [
   "parameters",
@@ -22,7 +22,6 @@ export const MLS_CONTROL_ELEMENTS = [
   "reveal",
   "approve",
   "remove-device",
-  "recovery",
   "identity-secret",
   "publish",
   "supply",
@@ -99,7 +98,6 @@ function buildIdentityRegistration(
     identity_public_key: string;
     certificate: string;
   },
-  name: string,
 ): Element {
   if (!identity.device_id || !identity.identity_public_key || !identity.certificate) {
     throw new Error("MLS-Registrierung ist unvollständig.");
@@ -107,7 +105,6 @@ function buildIdentityRegistration(
   return xml(elementName, {
     xmlns: MLS_NAMESPACE,
     device: identity.device_id,
-    name,
     "identity-key": identity.identity_public_key,
   }, xml("certificate", {}, identity.certificate));
 }
@@ -116,16 +113,16 @@ export function buildRegister(identity: {
   device_id: string;
   identity_public_key: string;
   certificate: string;
-}, name = "Tauri"): Element {
-  return buildIdentityRegistration("register", identity, name);
+}): Element {
+  return buildIdentityRegistration("register", identity);
 }
 
 export function buildResetIdentity(identity: {
   device_id: string;
   identity_public_key: string;
   certificate: string;
-}, name = "Tauri"): Element {
-  return buildIdentityRegistration("reset-identity", identity, name);
+}): Element {
+  return buildIdentityRegistration("reset-identity", identity);
 }
 
 export interface MlsDeviceListEntry {
@@ -173,11 +170,10 @@ export function buildLinkRegister(pending: {
   device_id: string;
   signature_public_key: string;
   commitment: string;
-}, name = "Tauri"): Element {
+}): Element {
   return xml("register", {
     xmlns: MLS_NAMESPACE,
     device: pending.device_id,
-    name,
   },
     xml("signature-key", { scheme: "0x0807" }, pending.signature_public_key),
     xml("commitment", {}, pending.commitment),
@@ -247,4 +243,60 @@ export function epochAttribute(element: Element): number {
   const epoch = Number(element.attrs.epoch);
   if (!Number.isSafeInteger(epoch) || epoch < 0) throw new Error("Ungültige MLS-Epoche.");
   return epoch;
+}
+
+export function buildIdentityKept(): Element {
+  return xml("identity-kept", { xmlns: MLS_NAMESPACE });
+}
+
+export function buildSingleDevice(deviceId: string): Element {
+  if (!/^[0-9a-f]{32}$/.test(deviceId)) throw new Error("Ungültige Geräte-ID.");
+  return xml("single-device", { xmlns: MLS_NAMESPACE, id: deviceId });
+}
+
+export function buildNotUrgent(): Element {
+  return xml("not-urgent", { xmlns: MLS_NAMESPACE });
+}
+
+export function buildBackupMessage(input: {
+  envelope: Element;
+  name?: string;
+  message?: string;
+  seq?: number;
+}): Element {
+  if (input.envelope.getName() !== "envelope" || input.envelope.getNS() !== SCE_NAMESPACE) {
+    throw new Error("Backup-Nachricht ohne SCE-Envelope.");
+  }
+  if (input.seq !== undefined && (!Number.isSafeInteger(input.seq) || input.seq < 0)) {
+    throw new Error("Ungültige Backup-Sequenz.");
+  }
+  return xml("backup-message", {
+    xmlns: MLS_NAMESPACE,
+    ...(input.name !== undefined ? { name: input.name } : {}),
+    ...(input.message !== undefined ? { message: input.message } : {}),
+    ...(input.seq !== undefined ? { seq: String(input.seq) } : {}),
+  }, input.envelope);
+}
+
+export function parseBackupMessage(element: Element): {
+  envelope: Element;
+  name?: string;
+  message?: string;
+  seq?: number;
+} {
+  if (element.getName() !== "backup-message" || element.getNS() !== MLS_NAMESPACE) {
+    throw new Error("Ungültige Backup-Nachricht.");
+  }
+  const envelope = element.getChild("envelope", SCE_NAMESPACE);
+  if (!envelope) throw new Error("Backup-Nachricht ohne SCE-Envelope.");
+  const seq = element.attrs.seq === undefined ? undefined : Number(element.attrs.seq);
+  if (seq !== undefined && (!Number.isSafeInteger(seq) || seq < 0)) {
+    throw new Error("Ungültige Backup-Sequenz.");
+  }
+  return {
+    envelope,
+    name: element.attrs.name,
+    message: element.attrs.message,
+    seq,
+  };
 }

@@ -246,9 +246,7 @@ test("Space-Nachrichten binden Envelope an Actor und vollen Channel", async () =
   assert.equal(messages[0].actor, "alice@a.example");
   assert.equal(messages[0].channelJid, openChannel);
   assert.equal(messages[0].body, "Hallo Channel");
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].attrs.to, openChannel);
-  assert.equal(sent[0].getChild("position", "urn:xmpp:groups:1").attrs.delivered, "1");
+  assert.equal(sent.length, 0);
   delete globalThis.window;
 });
 

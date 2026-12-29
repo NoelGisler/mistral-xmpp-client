@@ -258,9 +258,11 @@ export async function sealAesGcm(input: {
   plaintext: Uint8Array;
   key: Uint8Array;
   associatedData?: Uint8Array;
+  nonce?: Uint8Array;
 }): Promise<Uint8Array> {
   if (input.key.length !== 32) throw new Error("AES-256-GCM benötigt einen 32-Byte-Key.");
-  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const nonce = input.nonce ?? crypto.getRandomValues(new Uint8Array(12));
+  if (nonce.length !== 12) throw new Error("AES-GCM-Nonce muss 12 Bytes haben.");
   const cryptoKey = await crypto.subtle.importKey(
     "raw",
     input.key.buffer as ArrayBuffer,

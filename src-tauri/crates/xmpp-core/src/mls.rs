@@ -266,7 +266,7 @@ impl MlsEngine {
             .with_leaf_node_extensions(leaf_extensions(&certificate)?)?
             .use_ratchet_tree_extension(true)
             .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
-            .padding_size(256)
+            .padding_size(0)
             .max_past_epochs(if direct_peer.is_some() { 5 } else { 0 })
             .build();
         let group = MlsGroup::new_with_group_id(
@@ -866,7 +866,7 @@ impl MlsEngine {
             .with_leaf_node_extensions(leaf_extensions(&certificate)?)?
             .use_ratchet_tree_extension(true)
             .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
-            .padding_size(256)
+            .padding_size(0)
             .max_past_epochs(0)
             .build();
         let group = MlsGroup::new_with_group_id(
@@ -1387,7 +1387,7 @@ fn join_config(direct: bool) -> MlsGroupJoinConfig {
     MlsGroupJoinConfig::builder()
         .use_ratchet_tree_extension(true)
         .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
-        .padding_size(256)
+        .padding_size(0)
         .max_past_epochs(if direct { 5 } else { 0 })
         .build()
 }

@@ -171,6 +171,12 @@ export const native = {
   mailCursorLoad: (account: string) => nativeInvoke<string | null>("mail_cursor_load", { account }),
   mailCursorSave: (account: string, cursor: string) =>
     nativeInvoke<void>("mail_cursor_save", { account, cursor }),
+  appDataLoad: (account: string, dataKey: string) =>
+    nativeInvoke<string | null>("app_data_load", { account, dataKey }),
+  appDataSave: (account: string, dataKey: string, value: string) =>
+    nativeInvoke<void>("app_data_save", { account, dataKey, value }),
+  appDataDelete: (account: string, dataKey: string) =>
+    nativeInvoke<boolean>("app_data_delete", { account, dataKey }),
 };
 
 export async function onNativeLog(listener: (event: LogEvent) => void): Promise<() => void> {

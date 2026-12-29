@@ -91,6 +91,9 @@ pub fn run() {
             recovery_code_save,
             mail_cursor_load,
             mail_cursor_save,
+            app_data_load,
+            app_data_save,
+            app_data_delete,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -657,6 +660,36 @@ fn mail_cursor_save(
     with_mls(&state, |mls| {
         mls.identities().save_mailbox_cursor(&account, &cursor)
     })
+}
+
+#[tauri::command]
+fn app_data_load(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    data_key: String,
+) -> Result<Option<String>, String> {
+    with_mls(&state, |mls| mls.identities().load_app_data(&account, &data_key))
+}
+
+#[tauri::command]
+fn app_data_save(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    data_key: String,
+    value: String,
+) -> Result<(), String> {
+    with_mls(&state, |mls| {
+        mls.identities().save_app_data(&account, &data_key, &value)
+    })
+}
+
+#[tauri::command]
+fn app_data_delete(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    data_key: String,
+) -> Result<bool, String> {
+    with_mls(&state, |mls| mls.identities().delete_app_data(&account, &data_key))
 }
 
 fn with_mls<T>(
