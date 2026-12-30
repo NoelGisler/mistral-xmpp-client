@@ -1,3 +1,4 @@
+pub mod backup;
 pub mod discovery;
 pub mod identity;
 mod identity_link;
@@ -7,6 +8,7 @@ pub mod protocol;
 pub mod provider;
 pub mod transport;
 
+pub use backup::{decrypt_backup, encrypt_backup};
 pub use discovery::{autodetect, DetectedConnection};
 pub use identity::{DeviceIdentity, IdentityStore, LinkCommitment, LinkNumber, PendingLinkData};
 pub use mls::{CommitData, GroupData, KeyPackageData, MlsEngine, ProcessedData};

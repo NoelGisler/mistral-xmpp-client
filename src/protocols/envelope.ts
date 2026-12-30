@@ -13,22 +13,26 @@ export interface EnvelopeContent {
   thread?: string;
   timestamp: string;
   kind: Exclude<ConversationKind, "mail">;
+  additionalChildren?: Element[];
 }
 
 export function buildEnvelope(input: EnvelopeContent): string {
-  if ((input.kind as ConversationKind) === "mail") throw new Error("Mail Topics verwendet OpenPGP und keinen MLS-Envelope.");
+  if ((input.kind as ConversationKind) === "mail") throw new Error("Mail Topics verwendet eigene Letter und keinen MLS-Envelope.");
   const from = bareJid(input.from);
   const to = input.kind === "group" ? fullJid(input.to) : bareJid(input.to);
   if (!from || !to) throw new Error("Envelope benötigt Absender und Empfänger.");
   if (input.kind === "group" && !to.includes("/")) {
     throw new Error("Ein Space-Envelope benötigt die volle Channel-JID.");
   }
-  if (!input.body.trim()) throw new Error("Eine Nachricht darf nicht leer sein.");
+  if (!input.body.trim() && (input.additionalChildren ?? []).length === 0) {
+    throw new Error("Eine Nachricht darf nicht leer sein.");
+  }
   const subject = normalizeSubject(input.subject ?? "");
   const content = [
-    xml("body", { xmlns: "jabber:client" }, input.body),
+    ...(input.body.trim() ? [xml("body", { xmlns: "jabber:client" }, input.body)] : []),
     ...(subject ? [xml("subject", { xmlns: "jabber:client" }, subject)] : []),
     ...(input.thread ? [xml("thread", { xmlns: "jabber:client" }, input.thread)] : []),
+    ...(input.additionalChildren ?? []),
   ];
   return xml(
     "envelope",
@@ -44,7 +48,7 @@ export function parseEnvelope(
   xmlText: string,
   conversationKind: Exclude<ConversationKind, "mail"> = "direct",
 ): EnvelopeContent {
-  if ((conversationKind as ConversationKind) === "mail") throw new Error("Mail Topics verwendet OpenPGP und keinen MLS-Envelope.");
+  if ((conversationKind as ConversationKind) === "mail") throw new Error("Mail Topics verwendet eigene Letter und keinen MLS-Envelope.");
   const envelope = parseXmlElement(xmlText);
   if (!envelope || envelope.getName() !== "envelope" || envelope.getNS() !== SCE_NAMESPACE) {
     throw new Error("Ungültiger XEP-0420-Envelope.");
@@ -57,7 +61,10 @@ export function parseEnvelope(
   const body = content?.getChildText("body", "jabber:client") ?? "";
   const subject = content?.getChildText("subject", "jabber:client") ?? undefined;
   const thread = content?.getChildText("thread", "jabber:client") ?? undefined;
-  if (!from || !to || !timestamp || !body.trim()) {
+  const additionalChildren = content?.getChildElements().filter((child) =>
+    !["body", "subject", "thread"].includes(child.getName()) || child.getNS() !== "jabber:client",
+  ) ?? [];
+  if (!from || !to || !timestamp || (!body.trim() && additionalChildren.length === 0)) {
     throw new Error("Envelope enthält nicht alle Pflichtangaben.");
   }
   if (conversationKind === "group" && !to.includes("/")) {
@@ -73,6 +80,7 @@ export function parseEnvelope(
     thread: thread || undefined,
     timestamp,
     kind: conversationKind,
+    additionalChildren,
   };
 }
 
@@ -104,6 +112,10 @@ export function buildEncryptedMessage(input: {
   to: string;
   type: "chat" | "normal" | "groupchat";
   ciphertext: string;
+  singleDevice?: string;
+  notUrgent?: boolean;
+  noStore?: boolean;
+  additionalChildren?: Element[];
 }): Element {
   if (input.id.trim().length === 0 || !input.ciphertext) {
     throw new Error("Verschlüsselte Nachricht benötigt ID und Ciphertext.");
@@ -112,12 +124,18 @@ export function buildEncryptedMessage(input: {
   if (input.type === "groupchat" && !to.includes("/")) {
     throw new Error("Eine Space-Nachricht benötigt eine volle Channel-JID.");
   }
+  if (input.singleDevice !== undefined && !/^[0-9a-f]{32}$/.test(input.singleDevice)) {
+    throw new Error("Ungültige Geräte-ID für Single-Device-Nachricht.");
+  }
   const stanza = xml(
     "message",
     { id: input.id, to, type: input.type },
     xml("encrypted", { xmlns: MLS_NAMESPACE }, input.ciphertext),
+    ...(input.singleDevice ? [xml("single-device", { xmlns: MLS_NAMESPACE, id: input.singleDevice })] : []),
     xml("encryption", { xmlns: EME_NAMESPACE, namespace: MLS_NAMESPACE, name: "MLS" }),
-    xml("store", { xmlns: "urn:xmpp:hints" }),
+    ...(input.additionalChildren ?? []),
+    ...(input.notUrgent ? [xml("not-urgent", { xmlns: MLS_NAMESPACE })] : []),
+    xml(input.noStore ? "no-store" : "store", { xmlns: "urn:xmpp:hints" }),
   );
   assertNoOuterContent(stanza);
   return stanza;

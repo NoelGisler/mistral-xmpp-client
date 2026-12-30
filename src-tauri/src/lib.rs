@@ -8,9 +8,9 @@ use std::{
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use tauri::Manager;
 use xmpp_core::{
-    autodetect, CommitData, DetectedConnection, DeviceIdentity, DirectTlsManager,
-    DirectTlsReadResult, GroupData, IdentityStore, KeyPackageData, MlsEngine, PendingLinkData,
-    ProcessedData,
+    autodetect, decrypt_backup, encrypt_backup, CommitData, DetectedConnection, DeviceIdentity,
+    DirectTlsManager, DirectTlsReadResult, GroupData, IdentityStore, KeyPackageData, MlsEngine,
+    PendingLinkData, ProcessedData,
 };
 
 struct AppState {
@@ -80,6 +80,9 @@ pub fn run() {
             mls_group_state,
             mls_create_mail_group,
             mls_export_topic_key,
+            mls_export_pending_topic_key,
+            mls_store_proposal,
+            mls_mail_create_group_info,
             mls_create_mail_certificate,
             mls_identity_public_key,
             mail_key_load,
@@ -88,6 +91,12 @@ pub fn run() {
             recovery_code_save,
             mail_cursor_load,
             mail_cursor_save,
+            app_data_load,
+            app_data_save,
+            app_data_delete,
+            app_data_list,
+            backup_encrypt,
+            backup_decrypt,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -528,6 +537,40 @@ fn mls_export_topic_key(
 }
 
 #[tauri::command]
+fn mls_export_pending_topic_key(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    conversation_jid: String,
+) -> Result<String, String> {
+    with_mls(&state, |mls| {
+        mls.export_pending_topic_key(&account, &conversation_jid)
+    })
+}
+
+#[tauri::command]
+fn mls_store_proposal(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    conversation_jid: String,
+    proposal: String,
+) -> Result<(), String> {
+    with_mls(&state, |mls| {
+        mls.store_proposal(&account, &conversation_jid, &proposal)
+    })
+}
+
+#[tauri::command]
+fn mls_mail_create_group_info(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    conversation_jid: String,
+) -> Result<String, String> {
+    with_mls(&state, |mls| {
+        mls.mail_create_group_info(&account, &conversation_jid)
+    })
+}
+
+#[tauri::command]
 fn mls_create_mail_group(
     state: tauri::State<'_, AppState>,
     account: String,
@@ -620,6 +663,59 @@ fn mail_cursor_save(
     with_mls(&state, |mls| {
         mls.identities().save_mailbox_cursor(&account, &cursor)
     })
+}
+
+#[tauri::command]
+fn app_data_load(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    data_key: String,
+) -> Result<Option<String>, String> {
+    with_mls(&state, |mls| mls.identities().load_app_data(&account, &data_key))
+}
+
+#[tauri::command]
+fn app_data_save(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    data_key: String,
+    value: String,
+) -> Result<(), String> {
+    with_mls(&state, |mls| {
+        mls.identities().save_app_data(&account, &data_key, &value)
+    })
+}
+
+#[tauri::command]
+fn app_data_delete(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    data_key: String,
+) -> Result<bool, String> {
+    with_mls(&state, |mls| mls.identities().delete_app_data(&account, &data_key))
+}
+
+#[tauri::command]
+fn app_data_list(
+    state: tauri::State<'_, AppState>,
+    account: String,
+    prefix: String,
+) -> Result<Vec<(String, String)>, String> {
+    with_mls(&state, |mls| mls.identities().list_app_data(&account, &prefix))
+}
+
+#[tauri::command]
+fn backup_encrypt(plaintext: String, passphrase: String) -> Result<String, String> {
+    let plaintext = decode_base64(&plaintext)?;
+    let encrypted = encrypt_backup(&plaintext, &passphrase).map_err(error_string)?;
+    Ok(BASE64.encode(encrypted))
+}
+
+#[tauri::command]
+fn backup_decrypt(encrypted: String, passphrase: String) -> Result<String, String> {
+    let encrypted = decode_base64(&encrypted)?;
+    let plaintext = decrypt_backup(&encrypted, &passphrase).map_err(error_string)?;
+    Ok(BASE64.encode(plaintext))
 }
 
 fn with_mls<T>(

@@ -152,6 +152,12 @@ export const native = {
     nativeInvoke<GroupData>("mls_create_mail_group", { account, conversationJid, groupId }),
   mlsExportTopicKey: (account: string, conversationJid: string) =>
     nativeInvoke<string>("mls_export_topic_key", { account, conversationJid }),
+  mlsExportPendingTopicKey: (account: string, conversationJid: string) =>
+    nativeInvoke<string>("mls_export_pending_topic_key", { account, conversationJid }),
+  mlsStoreProposal: (account: string, conversationJid: string, proposal: string) =>
+    nativeInvoke<void>("mls_store_proposal", { account, conversationJid, proposal }),
+  mlsMailCreateGroupInfo: (account: string, conversationJid: string) =>
+    nativeInvoke<string>("mls_mail_create_group_info", { account, conversationJid }),
   mlsCreateMailCertificate: (account: string, mailSignatureKey: string, notBefore: number) =>
     nativeInvoke<string>("mls_create_mail_certificate", { account, mailSignatureKey, notBefore }),
   mlsIdentityPublicKey: (account: string) =>
@@ -165,6 +171,18 @@ export const native = {
   mailCursorLoad: (account: string) => nativeInvoke<string | null>("mail_cursor_load", { account }),
   mailCursorSave: (account: string, cursor: string) =>
     nativeInvoke<void>("mail_cursor_save", { account, cursor }),
+  appDataLoad: (account: string, dataKey: string) =>
+    nativeInvoke<string | null>("app_data_load", { account, dataKey }),
+  appDataSave: (account: string, dataKey: string, value: string) =>
+    nativeInvoke<void>("app_data_save", { account, dataKey, value }),
+  appDataDelete: (account: string, dataKey: string) =>
+    nativeInvoke<boolean>("app_data_delete", { account, dataKey }),
+  appDataList: (account: string, prefix: string) =>
+    nativeInvoke<[string, string][]>("app_data_list", { account, prefix }),
+  backupEncrypt: (plaintext: string, passphrase: string) =>
+    nativeInvoke<string>("backup_encrypt", { plaintext, passphrase }),
+  backupDecrypt: (encrypted: string, passphrase: string) =>
+    nativeInvoke<string>("backup_decrypt", { encrypted, passphrase }),
 };
 
 export async function onNativeLog(listener: (event: LogEvent) => void): Promise<() => void> {

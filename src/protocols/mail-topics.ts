@@ -52,7 +52,13 @@ export interface MailEntry {
   data?: string;
   commits: Element[];
   welcome?: Element;
-  topicKey?: { groupId: string; epoch: number; mailKey: string; wrapped: string };
+  topicKey?: {
+    groupId: string;
+    epoch: number;
+    key?: string;
+    mailKey?: string;
+    wrapped?: string;
+  };
   element: Element;
 }
 
@@ -73,7 +79,8 @@ export interface MailLetter {
   importance: "quiet" | "normal" | "important";
   reactions?: { target: string; emoji: string };
   ask?: string[];
-  origin?: string;
+  origin?: { entry: string; successor: boolean };
+  topicKeys?: { groupId: string; epoch: number; key: string; side?: string }[];
 }
 
 export interface MailContent {
@@ -94,6 +101,7 @@ export interface MailAttachment {
   name: string;
   type: string;
   size: number;
+  length?: number;
   sha256: string;
   key: string;
   display?: string;
@@ -124,6 +132,30 @@ export interface TopicKeyEntry {
   groupId: string;
   epoch: number;
   wrapped: string;
+}
+
+export interface MailAccountInfo {
+  enabled: boolean;
+  lost: boolean;
+}
+
+export interface DeviceTopicKeyEntry {
+  topic: string;
+  side?: string;
+  groupId: string;
+  epoch: number;
+  key?: string;
+}
+
+export interface MailReceiptPosition {
+  jid?: string;
+  side?: string;
+  version?: number;
+  groupId?: string;
+  epoch?: number;
+  delivered?: string;
+  undelivered: string[];
+  sealed: string;
 }
 
 export function randomTopicJid(service: string): string {
@@ -165,6 +197,7 @@ export function buildContent(input: {
         name: att.name,
         type: att.type,
         size: String(att.size),
+        ...(att.length !== undefined ? { length: String(att.length) } : {}),
         sha256: att.sha256,
         key: att.key,
         ...(att.display ? { display: att.display } : {}),
@@ -195,6 +228,7 @@ export function parseContent(xmlText: string): MailContent {
     name: att.attrs.name ?? "",
     type: att.attrs.type ?? "application/octet-stream",
     size: Number(att.attrs.size ?? 0),
+    length: att.attrs.length === undefined ? undefined : Number(att.attrs.length),
     sha256: att.attrs.sha256 ?? "",
     key: att.attrs.key ?? "",
     display: att.attrs.display,
@@ -231,7 +265,7 @@ export function buildLetter(input: {
   importance?: "quiet" | "normal" | "important";
   reactions?: { target: string; emoji: string };
   ask?: string[];
-  origin?: string;
+  origin?: { entry: string; successor: boolean };
 }): Element {
   const topic = bareJid(input.topic);
   const recipients = input.recipients.map(bareJid);
@@ -259,7 +293,11 @@ export function buildLetter(input: {
     ...(input.ask ?? []).map((jid) => xml("ask", { xmlns: MAIL_NAMESPACE, jid: bareJid(jid) })),
     ...(input.reactions ? [xml("reactions", { xmlns: REACTIONS_NAMESPACE, id: input.reactions.target },
       xml("reaction", {}, input.reactions.emoji))] : []),
-    ...(input.origin ? [xml("origin", { xmlns: MAIL_NAMESPACE, entry: input.origin })] : []),
+    ...(input.origin ? [xml("origin", {
+      xmlns: MAIL_NAMESPACE,
+      entry: input.origin.entry,
+      ...(input.origin.successor ? { successor: "true" } : {}),
+    })] : []),
     ...recipients.map((jid) => xml("to", { jid })),
     ...(input.content ? [xml("content", {}, input.content)] : []),
   );
@@ -290,7 +328,19 @@ export function parseLetter(xmlText: string): MailLetter {
   if (!["quiet", "normal", "important"].includes(importance)) throw new Error("Ungültige Mail-Wichtigkeit.");
   const changes = element.getChildElements().filter((child) => isChange(child));
   const ask = element.getChildren("ask", MAIL_NAMESPACE).map((a) => bareJid(a.attrs.jid ?? "")).filter(Boolean);
-  const origin = element.getChild("origin", MAIL_NAMESPACE)?.attrs.entry;
+  const originElement = element.getChild("origin", MAIL_NAMESPACE);
+  const origin = originElement ? {
+    entry: originElement.attrs.entry ?? "",
+    successor: originElement.attrs.successor === "true",
+  } : undefined;
+  if (origin && decodeBase64(origin.entry).length !== 32) throw new Error("Ungültige Origin-Entry-ID.");
+  const topicKeysEl = element.getChild("topic-keys", MAIL_NAMESPACE);
+  const topicKeys = topicKeysEl?.getChildren("topic-key", MAIL_NAMESPACE).map((tk) => ({
+    groupId: tk.attrs["group-id"] ?? "",
+    epoch: Number(tk.attrs.epoch ?? 0),
+    key: tk.getText().trim(),
+    side: topicKeysEl.attrs.side,
+  })).filter((tk) => tk.groupId && tk.key);
   return {
     element,
     jws: "",
@@ -309,7 +359,30 @@ export function parseLetter(xmlText: string): MailLetter {
     reactions: reactions && reaction ? { target: reactions.attrs.id ?? "", emoji: reaction } : undefined,
     ask: ask.length > 0 ? ask : undefined,
     origin,
+    topicKeys: topicKeys && topicKeys.length > 0 ? topicKeys : undefined,
   };
+}
+
+export function buildMailAccountGet(): Element {
+  return xml("account", { xmlns: MAIL_NAMESPACE });
+}
+
+export function buildMailAccountSet(input: { enabled: boolean; lost?: boolean }): Element {
+  return xml("account", {
+    xmlns: MAIL_NAMESPACE,
+    enabled: String(input.enabled),
+    ...(input.lost ? { lost: "true" } : {}),
+  });
+}
+
+export function parseMailAccount(stanza: Element): MailAccountInfo | null {
+  const account = stanza.getChild("account", MAIL_NAMESPACE) ??
+    (stanza.getName() === "account" && stanza.getNS() === MAIL_NAMESPACE ? stanza : null);
+  if (!account) return null;
+  if (account.attrs.enabled !== "true" && account.attrs.enabled !== "false") {
+    throw new Error("Mail-Account ohne gültigen enabled-Status.");
+  }
+  return { enabled: account.attrs.enabled === "true", lost: account.attrs.lost === "true" };
 }
 
 export function buildMailKeyGet(): Element {
@@ -386,6 +459,65 @@ export function parseTopicKeys(stanza: Element): { mailKeyId?: string; keys: Top
     cursor: el.attrs.cursor,
     complete: el.attrs.complete === "true",
   };
+}
+
+export function buildDeviceTopicKeysRequest(keys: DeviceTopicKeyEntry[]): Element {
+  return buildDeviceTopicKeys(keys, true);
+}
+
+export function buildDeviceTopicKeys(keys: DeviceTopicKeyEntry[], request = false): Element {
+  if (keys.length > 500) throw new Error("Ein Topic-Keys-Element enthält höchstens 500 Keys.");
+  return xml("topic-keys", {
+    xmlns: MAIL_NAMESPACE,
+    ...(request ? { request: "true" } : {}),
+  }, ...keys.map((key) => {
+    validateDeviceTopicKey(key, request);
+    return xml("topic-key", {
+      topic: bareJid(key.topic),
+      ...(key.side ? { side: key.side } : {}),
+      "group-id": key.groupId,
+      epoch: String(key.epoch),
+    }, request ? "" : key.key ?? "");
+  }));
+}
+
+export function parseDeviceTopicKeys(stanza: Element): {
+  request: boolean;
+  side?: string;
+  keys: DeviceTopicKeyEntry[];
+} {
+  const element = stanza.getChild("topic-keys", MAIL_NAMESPACE) ??
+    (stanza.getName() === "topic-keys" && stanza.getNS() === MAIL_NAMESPACE ? stanza : null);
+  if (!element) throw new Error("Element ohne Topic Keys.");
+  const request = element.attrs.request === "true";
+  const side = element.attrs.side;
+  if (side !== undefined && !/^[0-9a-f]{16}$/.test(side)) throw new Error("Ungültige Side-Thread-ID.");
+  const children = element.getChildren("topic-key", MAIL_NAMESPACE);
+  if (children.length > 500) throw new Error("Zu viele Topic Keys.");
+  const keys = children.map((child) => {
+    const key: DeviceTopicKeyEntry = {
+      topic: bareJid(child.attrs.topic ?? ""),
+      side: child.attrs.side ?? side,
+      groupId: child.attrs["group-id"] ?? "",
+      epoch: Number(child.attrs.epoch ?? 0),
+      key: child.getText().trim() || undefined,
+    };
+    validateDeviceTopicKey(key, request);
+    return key;
+  });
+  return { request, side, keys };
+}
+
+function validateDeviceTopicKey(key: DeviceTopicKeyEntry, request: boolean): void {
+  if (!key.topic.includes("@") || decodeBase64(key.groupId).length < 16 ||
+      !Number.isSafeInteger(key.epoch) || key.epoch < 0 ||
+      (key.side !== undefined && !/^[0-9a-f]{16}$/.test(key.side))) {
+    throw new Error("Ungültiger Topic-Key-Eintrag.");
+  }
+  if (!request && (!key.key || decodeBase64(key.key).length !== 32)) {
+    throw new Error("Ein gesendeter Topic Key muss 32 Bytes haben.");
+  }
+  if (request && key.key) throw new Error("Eine Topic-Key-Anfrage enthält keinen Key-Text.");
 }
 
 export function buildPrivateStore(version: number, sealed: string): Element {
@@ -498,13 +630,25 @@ export function buildDeliver(entry: Element): Element {
   return xml("deliver", { xmlns: MAIL_NAMESPACE }, entry);
 }
 
-export function buildMailboxRequest(after?: string, max = 50): Element {
-  if (!Number.isSafeInteger(max) || max < 1 || max > 100) throw new Error("Ungültige Mailbox-Größe.");
+export function buildMailboxRequest(
+  after?: string,
+  max = 50,
+  options: { deviceId?: string; hold?: string[]; release?: string[] } = {},
+): Element {
+  if (!Number.isSafeInteger(max) || max < 0 || max > 100) throw new Error("Ungültige Mailbox-Größe.");
+  if (max === 0 && !after) throw new Error("Eine Bestätigung ohne Abruf benötigt einen Cursor.");
+  if (options.deviceId !== undefined && !/^[0-9a-f]{32}$/.test(options.deviceId)) {
+    throw new Error("Ungültige Geräte-ID für die Mailbox.");
+  }
   return xml("mailbox", {
     xmlns: MAIL_NAMESPACE,
     ...(after ? { after } : {}),
     max: String(max),
-  });
+    ...(options.deviceId ? { device: options.deviceId } : {}),
+  },
+    ...(options.hold ?? []).map((topic) => xml("hold", { topic: bareJid(topic) })),
+    ...(options.release ?? []).map((topic) => xml("release", { topic: bareJid(topic) })),
+  );
 }
 
 export function parseMailbox(stanza: Element): {
@@ -512,6 +656,9 @@ export function parseMailbox(stanza: Element): {
   complete: boolean;
   gap: boolean;
   entries: Element[];
+  hold: Element[];
+  release: Element[];
+  accessLost: Element[];
 } {
   const mailbox = stanza.getChild("mailbox", MAIL_NAMESPACE);
   if (!mailbox) throw new Error("Antwort ohne Mailbox.");
@@ -520,6 +667,9 @@ export function parseMailbox(stanza: Element): {
     complete: mailbox.attrs.complete === "true",
     gap: mailbox.attrs.gap === "true",
     entries: mailbox.getChildren("entry", MAIL_NAMESPACE),
+    hold: mailbox.getChildren("hold", MAIL_NAMESPACE),
+    release: mailbox.getChildren("release", MAIL_NAMESPACE),
+    accessLost: mailbox.getChildren("access-lost", MAIL_NAMESPACE),
   };
 }
 
@@ -550,6 +700,92 @@ export function buildPosition(delivered: string, read?: string, side?: string): 
     ...(read ? { read } : {}),
     ...(side ? { side } : {}),
   });
+}
+
+export function buildReceipt(input: { read?: string; unreadable?: string[] }): Element {
+  if (input.read !== undefined) assertEntryId(input.read);
+  return xml("receipt", {
+    xmlns: MAIL_NAMESPACE,
+    ...(input.read ? { read: input.read } : {}),
+  }, ...(input.unreadable ?? []).map((entry) => {
+    assertEntryId(entry);
+    return xml("unreadable", { entry });
+  }));
+}
+
+export function parseReceipt(xmlText: string): { read?: string; unreadable: string[] } {
+  const element = parseXmlElement(xmlText);
+  if (element.getName() !== "receipt" || element.getNS() !== MAIL_NAMESPACE) {
+    throw new Error("Ungültige Mail-Receipt.");
+  }
+  const read = element.attrs.read;
+  if (read !== undefined) assertEntryId(read);
+  const unreadable = element.getChildren("unreadable", MAIL_NAMESPACE).map((entry) => {
+    const id = entry.attrs.entry ?? "";
+    assertEntryId(id);
+    return id;
+  });
+  return { read, unreadable };
+}
+
+export function buildEncryptedPosition(input: {
+  version: number;
+  groupId: string;
+  epoch: number;
+  sealed: string;
+  side?: string;
+}): Element {
+  if (!Number.isSafeInteger(input.version) || input.version < 1 ||
+      !Number.isSafeInteger(input.epoch) || input.epoch < 0 ||
+      decodeBase64(input.groupId).length < 16) {
+    throw new Error("Ungültige verschlüsselte Mail-Position.");
+  }
+  decodeBase64(input.sealed);
+  if (input.side !== undefined && !/^[0-9a-f]{16}$/.test(input.side)) {
+    throw new Error("Ungültige Side-Thread-ID.");
+  }
+  return xml("position", {
+    xmlns: MAIL_NAMESPACE,
+    version: String(input.version),
+    "group-id": input.groupId,
+    epoch: String(input.epoch),
+    ...(input.side ? { side: input.side } : {}),
+  }, input.sealed);
+}
+
+export function parseMailPositions(stanza: Element): MailReceiptPosition[] {
+  const positions = stanza.getChild("positions", MAIL_NAMESPACE) ??
+    (stanza.getName() === "positions" && stanza.getNS() === MAIL_NAMESPACE ? stanza : null);
+  if (!positions) return [];
+  return positions.getChildren("position", MAIL_NAMESPACE).map((position) => {
+    const version = position.attrs.version === undefined ? undefined : Number(position.attrs.version);
+    const epoch = position.attrs.epoch === undefined ? undefined : Number(position.attrs.epoch);
+    if (version !== undefined && (!Number.isSafeInteger(version) || version < 1) ||
+        epoch !== undefined && (!Number.isSafeInteger(epoch) || epoch < 0)) {
+      throw new Error("Ungültige Receipt-Version oder Epoche.");
+    }
+    const delivered = position.attrs.delivered;
+    if (delivered !== undefined) assertEntryId(delivered);
+    const undelivered = (position.attrs.undelivered ?? "").split(/\s+/).filter(Boolean);
+    for (const entry of undelivered) assertEntryId(entry);
+    const sealed = position.getText().trim();
+    if (sealed) decodeBase64(sealed);
+    return {
+      jid: position.attrs.jid ? bareJid(position.attrs.jid) : undefined,
+      side: position.attrs.side,
+      version,
+      groupId: position.attrs["group-id"],
+      epoch,
+      delivered,
+      undelivered,
+      sealed,
+    };
+  });
+}
+
+export function buildObtained(entry: string): Element {
+  assertEntryId(entry);
+  return xml("obtained", { xmlns: MAIL_NAMESPACE, entry });
 }
 
 export function buildPositionsGet(side?: string): Element {
@@ -640,6 +876,41 @@ export function buildTopicSettings(input: {
   );
 }
 
+export function buildTopicSettingsItem(input: {
+  muted?: boolean;
+  accepted?: boolean;
+  labels?: string[];
+}): Element {
+  return xml("topic-settings", {
+    xmlns: MAIL_NAMESPACE,
+    ...(input.muted !== undefined ? { muted: String(input.muted) } : {}),
+    ...(input.accepted !== undefined ? { accepted: String(input.accepted) } : {}),
+  }, ...(input.labels ?? []).map((label) => xml("label", {}, label)));
+}
+
+export function buildReadPositionItem(entry: string): Element {
+  assertEntryId(entry);
+  return xml("read-position", { xmlns: MAIL_NAMESPACE, entry });
+}
+
+export function buildKnownSigningKeyItem(input: {
+  service: string;
+  since: string;
+  id: string;
+  key: string;
+}): Element {
+  if (!input.service || !input.id || Number.isNaN(Date.parse(input.since)) ||
+      decodeBase64(input.key).length !== 32) {
+    throw new Error("Ungültiger bekannter Signing-Key.");
+  }
+  return xml("known", {
+    xmlns: MAIL_NAMESPACE,
+    service: input.service,
+    since: input.since,
+    id: input.id,
+  }, input.key);
+}
+
 export function buildStore(topic: string, entries: Element[]): Element {
   return xml("store", { xmlns: MAIL_NAMESPACE, topic: bareJid(topic) }, ...entries);
 }
@@ -710,6 +981,15 @@ export async function parseMailEntry(
   const commits = element.getChildren("commit", MLS_NAMESPACE);
   const welcome = element.getChild("welcome", MLS_NAMESPACE) ?? undefined;
   const topicKeyEl = element.getChild("topic-key", MAIL_NAMESPACE);
+  if (topicKeyEl) {
+    const epoch = Number(topicKeyEl.attrs.epoch ?? 0);
+    const keyText = topicKeyEl.getText().trim();
+    if (decodeBase64(topicKeyEl.attrs["group-id"] ?? "").length < 16 ||
+        !Number.isSafeInteger(epoch) || epoch < 0 ||
+        (keyText && decodeBase64(keyText).length !== (topicKeyEl.attrs["mail-key"] ? 40 : 32))) {
+      throw new Error("Ungültiger Topic Key im Mail Entry.");
+    }
+  }
   const fullJws = jws;
   const id = encodeBase64(await sha256(new TextEncoder().encode(fullJws)));
   return {
@@ -741,8 +1021,9 @@ export async function parseMailEntry(
     topicKey: topicKeyEl ? {
       groupId: topicKeyEl.attrs["group-id"] ?? "",
       epoch: Number(topicKeyEl.attrs.epoch ?? 0),
-      mailKey: topicKeyEl.attrs["mail-key"] ?? "",
-      wrapped: topicKeyEl.getText().trim(),
+      key: topicKeyEl.getText().trim() || undefined,
+      mailKey: topicKeyEl.attrs["mail-key"],
+      wrapped: topicKeyEl.attrs["mail-key"] ? topicKeyEl.getText().trim() : undefined,
     } : undefined,
     element,
   };
@@ -789,6 +1070,10 @@ export function validateRecordChain(record: MailRecord, previous?: MailTopicStat
   if (previous.latestReceived && Date.parse(record.received) < Date.parse(previous.latestReceived)) {
     throw new Error("Record-Zeit liegt vor dem vorherigen Record.");
   }
+}
+
+function assertEntryId(value: string): void {
+  if (decodeBase64(value).length !== 32) throw new Error("Ungültige Entry-ID.");
 }
 
 function validateChange(change: Element): Element {

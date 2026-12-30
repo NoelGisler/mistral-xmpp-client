@@ -8,10 +8,10 @@ Ein plattformübergreifender XMPP-Client mit **Tauri 2**, **TypeScript**, **Open
 
 | Erweiterung | Stand im Client |
 |---|---|
-| MLS End-to-End Encryption | **0.0.12**, `urn:xmpp:mls:0` |
-| Account-Based Group Chat | **0.0.9**, `urn:xmpp:groups:1` |
-| Mail Topics | **0.0.11**, `urn:xmpp:mail-topics:1` |
-| Account Recovery Code | **0.0.3**, `urn:xmpp:recovery-code:0` |
+| MLS End-to-End Encryption | **0.0.35**, `urn:xmpp:mls:0` |
+| Account-Based Group Chat | **0.0.28**, `urn:xmpp:groups:1` |
+| Mail Topics | **0.0.29**, `urn:xmpp:mail-topics:1` |
+| Encrypted Backup | **0.0.1**, `urn:xmpp:backup:0` |
 
 ### Transport und Login
 
@@ -35,6 +35,14 @@ Ein plattformübergreifender XMPP-Client mit **Tauri 2**, **TypeScript**, **Open
 - Beim Empfang müssen MLS-Absender, `actor` des Entries, Envelope-`<to/>` und tatsächlicher Channel übereinstimmen. Ein in einen anderen offenen Channel replayter Envelope wird nicht als Nachricht angezeigt.
 - Space-/Channel-Listen, Space-Erstellung und State-Abfrage, konsekutive Sequenzen pro Log, Duplikatbehandlung, Gap-Pufferung und MAM-Gap-Anfragen sowie Channel-bezogene Read Positions.
 - `log='channel'` wird nur für private Channels akzeptiert; nummerierte Entries werden nur als `groupchat` verarbeitet. Das alte `urn:xmpp:groups:0` ist deaktiviert.
+- ausgehende Envelopes verwenden die neuen Padding-Stufen; `<identity-kept/>`, `<single-device/>`, `<not-urgent/>` und `<backup-message/>` sind als MLS-Control-Formen vorhanden. Das alte MLS-`<recovery/>`-Control-Element ist entfernt.
+
+### Account Groups
+
+- Space- und Channel-Details sowie Info und Bilder werden verschlüsselt übertragen; die Associated Data bindet Space, Channel beziehungsweise Bild-ID.
+- Info verwendet die kleinen Padding-Stufen. Bilder sind auf 22.500 Bytes begrenzt und werden auf genau 32.768 Bytes gepaddet.
+- Space-Erstellung und State verwenden verschlüsselte Details und explizite Typen. Info-Keys werden ausgetauscht und sieben Tage für ausstehende Anfragen behalten.
+- Read Reports und Stored Confirmations verwenden das aktuelle `urn:xmpp:groups:1`-Wire-Format. Die zeitliche Verteilung der Reports ist bisher einfacher als die zufällige Verzögerung aus dem Entwurf.
 
 ### Geräte verknüpfen oder Identität zurücksetzen
 
@@ -44,25 +52,30 @@ Ein plattformübergreifender XMPP-Client mit **Tauri 2**, **TypeScript**, **Open
 - **Keine Identität irgendwo:** Erst dann wird eine neue Identität erstellt und registriert.
 - **Pairing-Ablauf:** Nach **Verknüpfung starten** zeigt das neue Gerät einen sechsstelligen Code; dieser wird ausschließlich auf dem Bestandsgerät eingegeben. Danach signiert das Bestandsgerät das Zertifikat. Sobald das Zertifikat auf dem neuen Gerät eintrifft, wird die Übernahme **automatisch** abgeschlossen — ohne manuelle Bestätigung.
 - **Nonce- und Code-Schutz:** Commitment, Reveal und Codeprüfung laufen nativ in Rust. Nonces sind nur einmal verwendbar, Bestätigungen laufen nach zehn Minuten ab, und ein falscher Code entfernt die pending Registrierung.
-- **Eingeschränkter Login:** Bei MLS-Fehlern greift automatisch ein Fallback (keine manuelle Option mehr). Die Hauptansicht öffnet sich mit dauerhafter Warnung; MLS-Versand und Read Positions sind deaktiviert, unverschlüsselte Nachrichten werden weiterhin verworfen und unabhängig funktionierende OpenPGP-Mail bleibt nutzbar.
+- **Eingeschränkter Login:** Bei MLS-Fehlern greift automatisch ein Fallback (keine manuelle Option mehr). Die Hauptansicht öffnet sich mit dauerhafter Warnung; MLS-Versand und Read Positions sind deaktiviert, unverschlüsselte Nachrichten werden weiterhin verworfen; Mail Topics ist im eingeschränkten Modus ebenfalls eingeschränkt.
 - QR-Scanning und das optionale Teilen des privaten Identity-Keys über `<identity-secret/>` sind nicht implementiert. Ein nur über numerisches Linking hinzugefügtes Gerät kann daher zunächst keine weiteren Geräte genehmigen.
 
 ### Mail Topics und MLS
 
-- **MLS-basierte Verschlüsselung** statt OpenPGP: Jeder Topic und Side Thread ist eine eigene MLS-Gruppe. Der Topic Key wird pro Epoche mit dem MLS-Exporter (`"XMPP Mail Topic Key v1"`) abgeleitet und behalten.
-- **Schlüsselhierarchie:** Mail Key (32 Bytes, pro Account, sichert die gespeicherten Topic Keys), Topic Keys (pro Epoche, aus MLS-Exporter), Letter Keys (zufällig, pro Letter), Mail Signature Keys (Ed25519, pro Gerät, durch MailCertificate mit der Identity Key zertifiziert).
-- **Kryptografische Primitive:** AES-256-GCM für versiegelte Daten (Letters, Files, Private Data), AES-256 Key Wrap (RFC 3394) für gewrappte Keys, JWS (RFC 7515, kompakt) mit Ed25519 (RFC 9864) für signierte Dokumente (Records, Letters, Content).
-- **MailCertificate:** TLS-serialisierte Struktur, mit dem Identity Key signiert über `"XMPP-Mail MailCertificate v1"`, bindet den Mail Signature Key eines Geräts an die Account-Identität.
-- **Neue Protokoll Elemente:** `<mail-key/>` (Backup des Mail Keys mit Recovery Code), `<topic-keys/>` (gespeicherte, gewrappte Topic Keys), `<prepare/>`/`<prepared/>` (Vorbereitung eines Letters mit MLS-Proposals), `<post/>` (Letter + Commit in einem Request), `<private/>` (Private Data), `<invitation/>` (KeyPackage-Claims für Mail), `<signing-keys/>` (Service-Signing-Keys), `<limits/>`, `<storage/>`, `<wanted/>`, `<access-lost/>`.
-- **Record-Format:** JWS-signiertes XML mit `typ="xmpp-mail-record"`, `kid` = Daumenprint des Service-Signing-Keys. Entry-ID = SHA-256 über den kompletten JWS.
-- **Letter-Format:** Content und Letter werden getrennt als JWS signiert (`typ="xmpp-mail-content"` bzw. `"xmpp-mail-letter"`), der Letter wird mit AES-256-GCM versiegelt, der Letter Key mit dem Topic Key gewrappt.
-- Topic-Adressen mit 20 zufälligen Zeichen aus `a`–`z` und `0`–`9`; Side-Thread-IDs mit 16 hexadezimalen Zeichen.
-- Detached Service-Signaturen über die exakten Record-Bytes, Entry-ID als SHA-256 des JWS, `previous`-Hash-Chain, Nummern und Zeiten sowie Member-/Owner-Übergänge.
-- `<post/>`/`<posted/>`, Mailbox mit opaken Cursorn, `complete`/`gap`, History-Anfragen, entschlüsselte Letters und Entry-Hash-Receipts (`delivered`/`read`).
-- Recovery-Codes mit 160 Zufallsbits, Base32-Format, HKDF-Code-ID. Mail-Backups enthalten den Mail Key (ID + 32 Bytes), verschlüsselt mit AES-256-GCM unter dem mit HKDF (`"XMPP Mail Recovery v1"`) aus dem Recovery Code abgeleiteten Key.
-- Native Speicherung pro Account für Mail-Key, Mail Signature Key, MailCertificate, Recovery-Code und Mailbox-Cursor in der vorhandenen SQLite-App-Datenbank.
+- **Account-Setup ohne Mail Key und Recovery Code:** `<account/>` meldet `enabled` und `lost`. Der frühere serverseitige Mail Key, seine Recovery-Code-Wiederherstellung und das alte Private-Data-Backup werden nicht mehr verwendet.
+- **Schlüsselhierarchie:** Topic Keys (32 Bytes pro Topic/Side Thread und Epoche, aus dem MLS-Exporter), Letter Keys (zufällig pro Letter) und Mail Signature Keys (Ed25519 pro Gerät, durch ein MailCertificate mit der Account-Identität zertifiziert). Topic Keys werden ausschließlich lokal behalten.
+- **Kryptografische Primitive:** AES-256-GCM für versiegelte Daten, AES-256 Key Wrap (RFC 3394) für Letter Keys, JWS (RFC 7515, kompakt) mit Ed25519 für Records, Letters und Content. Receipts leiten ihren Key mit HKDF-SHA-256 und `"XMPP Mail Receipts v1"` aus dem Topic Key ab.
+- **Letters:** Content und Letter werden getrennt signiert (`typ="xmpp-mail-content"` beziehungsweise `"xmpp-mail-letter"`). Der Letter wird mit AES-256-GCM versiegelt und der Letter Key mit dem Topic Key gewrappt. Padding verwendet 2.048/4.096/8.192/16.384 Bytes und danach Vielfache von 16.384 Bytes.
+- **Protokollfluss:** `<prepare/>`/`<prepared/>`, `<post/>`/`<posted/>`, History, `<wanted/>`, `<supply/>`, Reseal-Side-Letters, Service-Signing-Keys und `<access-lost/>` sind vorhanden. `<origin successor='true'/>` und das optionale Attachment-`length` sind im Wire-Format ergänzt.
+- **Mailbox:** Anfragen nennen die Device-ID. Entries und Topic Keys werden vor der Cursor-Bestätigung in der SQLite-App-Datenbank gespeichert; die Bestätigung erfolgt mit `max='0'`. `<hold/>` und `<release/>` steuern Delivery Reports für Stranger-Topics.
+- **Receipts:** Delivery wird vom Server des Members gemeldet, nicht mehr vom Client. Read Receipts sind verschlüsselte `<position/>`-Elemente mit Version, Group-ID und Epoche; `<obtained/>` bestätigt lokal vorhandene, zuvor als undelivered gemeldete Entries. Beim Öffnen eines Threads werden Positions angefragt.
+- **Lokaler State:** Mail Signature Key und MailCertificate liegen unter `mail-state`, rohe Topic Keys unter `mail-topic-key:` und Entries unter `mail-entry:`. Beim Start werden sie wieder geladen. Aus dem alten State wird nur der Mail Signature Key migriert; der überholte Mail Key wird ignoriert.
+- **Noch deferred:** Encrypted Device Sync und Mail Archive sind die neuen Quellen für ältere Letters und die Verteilung zwischen Geräten. Solange sie fehlen, bleibt `<wanted/>` der Fallback an andere Members; ein neuer Device-Stand allein stellt keine alte Mail-History wieder her.
 
-Der veröffentlichte Mail-Topics-Testvektor aus der Spezifikation wird in den Tests geprüft: Bob-Backup und Zertifikat, Alice-/Service-Zertifikate, Record-Signatur, Entry-ID, Letter-Entschlüsselung und Content-Signatur. (Die Tests für das neue MLS-basierte Format werden noch ergänzt.)
+Die veröffentlichten Vektoren für den Receipt-Key, die Associated Data und Bobs versiegelten Receipt werden in den Tests geprüft. Weitere Tests decken Account-Setup, Device-Topic-Keys, Mailbox-Bestätigung, Positions und `<obtained/>` ab.
+
+### Encrypted Backup
+
+- **Encrypted Backup 0.0.1:** Backup-Codes haben 160 Zufallsbits und 32 Base32-Zeichen. Die Code-ID verwendet HKDF-SHA-256 mit `"XMPP Backup Code ID v1"`.
+- **age:** Pieces und File Copies verwenden age v1 im Binärformat mit scrypt. Das Rust-Backend verschlüsselt mit Work Factor 10 und akzeptiert beim Entschlüsseln höchstens 14. Pieces erhalten Space-Padding, File Copies Zero-Padding nach der Formel aus dem Entwurf.
+- **Service-Grundlagen:** State, Create/Delete, Parts, List, Upload/Download, Commit und Code-Replacement sind implementiert. Frühere Codes werden mit AES-256-GCM und account-gebundener Associated Data versiegelt. Codes liegen in den generischen App-Daten und werden beim Löschen des Backups oder Logout entfernt.
+- **Vektor:** Der Rust-Core entschlüsselt das veröffentlichte age-Teststück und prüft dessen Länge und SHA-256.
+- **Aktuelle Grenze:** Es gibt noch keine Backup-Einstellungen-Oberfläche und keine automatische Erstellung, Wiederherstellung oder Neuverschlüsselung von Chat-/Mail-Inhalten. Die Service-Schicht ist damit eine Grundlage, noch kein abgeschlossener Backup-Flow. Letters, Topic Keys und Mail Signature Keys dürfen ohnehin nicht in das Backup; Mail-Einstellungen und Archive hängen von den deferred Device-Sync-/Archive-Erweiterungen ab.
 
 ### Oberfläche
 
@@ -76,11 +89,12 @@ Der veröffentlichte Mail-Topics-Testvektor aus der Spezifikation wird in den Te
 
 - `src/renderer.ts`: responsive UI, Space-/Channel- und Topic-State.
 - `src/xmpp-service.ts`: Direct-TLS-Login, MLS-Abläufe und Space-/Channel-Routing.
-- `src/mail-service.ts`: Mail-Keys, MailCertificates, Topics, Posts, Mailbox, Records und Receipts (MLS-basiert).
+- `src/mail-service.ts`: MailCertificates, lokale Topic Keys und Entries, Topics, Posts, Mailbox, Records und verschlüsselte Receipts.
+- `src/backup-service.ts` und `src/protocols/backup.ts`: Encrypted-Backup-Service, Wire-Formate, Codes, Pieces und File Copies.
 - `src/protocols/mail-crypto.ts`: AES-256-GCM, AES-KW, JWS/Ed25519, MailCertificate und HKDF-Operationen.
 - `src/protocols/mail-topics.ts`: Letter-, Record-, Post-, Prepare-, Mailbox- und History-Wire-Formate (`urn:xmpp:mail-topics:1`).
-- `src/protocols/groups.ts`: Spaces, Channels, Logs, Sequenzen und Read Positions.
-- `src/protocols/recovery.ts`: Recovery-Code-Format, HKDF-IDs und XML.
+- `src/protocols/groups.ts` und `src/protocols/groups-crypto.ts`: Spaces, Channels, Logs, Sequenzen, Read Positions sowie verschlüsselte Info und Bilder.
+- `src/protocols/padding.ts`: gemeinsame Padding-Stufen für MLS, Mail, Groups und Backup.
 - `src/direct-tls-connection.ts`: xmpp.js-Adapter für den nativen Socket.
 - `src/tauri.ts`: typisierte native Invoke-Brücke.
 - `src/logger.ts` und `src-tauri/src/logging.rs`: bereinigte Frontend-/Native-Ereignisse, In-App-Puffer und persistente Logdatei.
@@ -92,7 +106,7 @@ Die Login-Ansicht zeigt **Verbindungs-Logs**, die Hauptansicht einen einklappbar
 
 - Persistente Datei: **`app_log_dir/xmpp-client.log`**, im Anhang-Modus ohne Rotation. Falls Tauri kein Log-Verzeichnis meldet, wird **`app_data_dir/xmpp-client.log`** verwendet.
 - Das In-App-Panel hält die letzten **1.000 Ereignisse**; die Datei bleibt über Neustarts erhalten.
-- Passwörter, Recovery-Codes, Tokens, private Schlüssel sowie Nachrichten-/Stanza-Inhalte werden nicht protokolliert. Erkannte Secret-Zuweisungen, Private-Key-Blöcke und XML werden entfernt, Zeilenumbrüche bereinigt und einzelne Meldungen auf 4.000 Zeichen begrenzt.
+- Passwörter, Backup-Codes, Tokens, private Schlüssel sowie Nachrichten-/Stanza-Inhalte werden nicht protokolliert. Erkannte Secret-Zuweisungen, Private-Key-Blöcke und XML werden entfernt, Zeilenumbrüche bereinigt und einzelne Meldungen auf 4.000 Zeichen begrenzt.
 
 ## Entwicklung und Prüfungen
 
@@ -109,8 +123,8 @@ npm run tauri dev
 
 Aktueller Stand:
 
-- `npm test`: **76 Tests bestanden**, einschließlich Transportauswahl über den echten xmpp.js-Connect-Pfad, SRV-Autodetect, MLS-Geräteregistrierung, Device-Linking, Reset-Abläufen, Mail-Krypto (AES-GCM, AES-KW, JWS/Ed25519, HKDF-Testvektoren), Receipt-Regeln, Space-Routing, Replay-Ablehnung und Logging-Schutzregeln.
-- Rust-Core: **24 Tests bestanden** mit echten OpenMLS-Operationen, Zwei-Geräte-Linking, transaktionalem Reset, Mail-State-Persistenz, SRV-Auswahl-/Fallback-Tests und DNS-Resolver-Fallback-Tests.
+- `npm test`: **120 Tests bestanden**, einschließlich Transportauswahl über den echten xmpp.js-Connect-Pfad, SRV-Autodetect, MLS-Geräteregistrierung, Device-Linking, Reset-Abläufen, Mail-Krypto (AES-GCM, AES-KW, JWS/Ed25519, HKDF-Testvektoren), Mail-Protokollflows (Prepare/Post/Wanted/Supply/Topic-Keys), Receipt-Regeln, Space-Routing, Replay-Ablehnung und Logging-Schutzregeln.
+- Rust-Core: **27 Tests bestanden** mit echten OpenMLS-Operationen, Zwei-Geräte-Linking, transaktionalem Reset, Mail-State- und generische App-Data-Persistenz, age-Backup-Vektoren, SRV-Auswahl-/Fallback-Tests und DNS-Resolver-Fallback-Tests.
 - `npm run build`: TypeScript und Vite-Produktionsbuild bestanden.
 
 ### Android und iOS
@@ -137,13 +151,14 @@ iOS-Builds wurden noch nicht ausgeführt.
 ## Noch nicht abgeschlossen oder nicht live verifiziert
 
 - **Keine Live-Interoperability** mit einem Server, der diese neuen ProtoXEP-Versionen implementiert. Unit- und Vektortests ersetzen keinen Server-Test.
-- **Calls:** One-on-One Calls 0.0.2 und Group Calls 0.0.4 aus demselben Dokumentordner sind noch nicht implementiert.
+- **Calls:** One-on-One Calls 0.0.5 und Group Calls 0.0.7 aus demselben Dokumentordner sind noch nicht implementiert.
 - **Mail-Attachments und große Letters:** HTTP File Upload (XEP-0363), externe Data-URLs, sichere PDF-Darstellung und Attachments sind nicht implementiert. Letters über 64 KiB werden ausdrücklich abgelehnt statt falsch übertragen.
-- **Mail-Komfort und Administration:** vollständiges GFM-Rendering, Forwarding, Ask-/Inbox-Sortierung, Stranger-Acceptance und rosterabhängige Receipts, Labels, Suche, Leave/Block/Settings, bestätigtes Reopen, Address-Taken-Retry und der vollständige Members-Changed-Workflow fehlen.
-- **Mail-History und Keys:** Resealing/Supplying, vollständige Gap-Wiederherstellung über alle Pages, Private Data, Zertifikatsverifikation und Key-Change-Bestätigung in der UI, Key Replacement, Mail/Chat-Key-Linking sowie vollständige Korrektur-History und Side-Letter-Compose fehlen. Mehrere gleichzeitige Add-Änderungen werden abgelehnt.
-- **Offline-Mail:** ein persistenter Outbox-Versand und eine vollständige lokale, durchsuchbare Letter-Datenbank sind nicht implementiert.
+- **Mail-Komfort und Administration:** vollständiges GFM-Rendering, Forwarding, Ask-/Inbox-Sortierung, Labels, Suche, Leave/Block/Settings, bestätigtes Reopen, Address-Taken-Retry und der vollständige Members-Changed-Workflow fehlen. Contact Permissions 0.0.5 sind nicht integriert.
+- **Mail-History und Keys:** Resealing, Supplying und Wanted sind implementiert; Encrypted Device Sync 0.0.8 und Mail Archive 0.0.3, externe Commits für den MLS-Beitritt (`join='true'`), vollständige Gap-Wiederherstellung über alle Pages, synchronisierte Known Signing Keys, Zertifikats- und Key-Change-Bestätigung in der UI sowie vollständige Korrektur-History und Side-Letter-Compose fehlen.
+- **Offline-Mail:** rohe Entries und Topic Keys werden lokal persistiert. Ein persistenter Outbox-Versand, Attachments und eine vollständige durchsuchbare Letter-Datenbank sind nicht implementiert.
 - **Spaces-Verwaltung:** Einladungen annehmen/ablehnen, Join-Links, Leave, Member-/Rollen-/Channel-Verwaltung, vollständige inkrementelle State-Changes und der automatische Abgleich privater Audiences mit MLS-Bäumen fehlen.
-- **Recovery und Devices:** numerisches Device-Linking und Identitäts-Reset sind implementiert; MLS-Recovery-Backup, QR-Scanning, `<identity-secret/>`-Sharing und der vollständige KeyPackage-Lebenszyklus sind nicht abgeschlossen. Die SQLite-App-Datenbank ersetzt kein Betriebssystem-Secure-Storage/Stronghold; der Schutz ruhender Schlüssel hängt daher auch vom Betriebssystem und App-Sandboxing ab.
-- **Archive und weitere Profile:** vollständiges MAM-Catch-up, CSI, Push und Channel Binding/SCRAM-PLUS sind nicht abgeschlossen.
+- **Encrypted Backup:** Die age-/Service-Grundlagen und Vektortests sind vorhanden; Backup-UI, automatische Chat-Einträge, Restore, Piece-Verwaltung über mehrere Versionen und das Neuverschlüsseln nach einem Code-Wechsel fehlen noch. Die SQLite-App-Datenbank ersetzt kein Betriebssystem-Secure-Storage/Stronghold; der Schutz ruhender Schlüssel und Codes hängt daher auch vom Betriebssystem und App-Sandboxing ab.
+- **Devices:** numerisches Device-Linking und Identitäts-Reset sind implementiert; QR-Scanning, `<identity-secret/>`-Sharing, Backup-Code-Sharing und der vollständige KeyPackage-Lebenszyklus sind nicht abgeschlossen. Der private Identity Key wird nicht ins Encrypted Backup aufgenommen.
+- **Weitere Erweiterungen:** Profiles 0.0.5, Notification Sync 0.0.3, vollständiges MAM-Catch-up, CSI, Push und Channel Binding/SCRAM-PLUS sind nicht abgeschlossen.
 - **Native Builds:** `cargo check --locked --manifest-path src-tauri/Cargo.toml` ist in dieser Umgebung durch fehlendes `pkg-config`/GLib blockiert; WebKitGTK und librsvg fehlen ebenfalls. Der unabhängige Rust-Core ist davon nicht betroffen.
 - Die Kombination der ProtoXEP-Kryptobausteine ist gemäß den Dokumenten selbst noch kryptografisch zu prüfen. Dieser Client beansprucht keine bestätigte vollständige Compliance.

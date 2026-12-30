@@ -266,7 +266,7 @@ impl MlsEngine {
             .with_leaf_node_extensions(leaf_extensions(&certificate)?)?
             .use_ratchet_tree_extension(true)
             .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
-            .padding_size(256)
+            .padding_size(0)
             .max_past_epochs(if direct_peer.is_some() { 5 } else { 0 })
             .build();
         let group = MlsGroup::new_with_group_id(
@@ -866,7 +866,7 @@ impl MlsEngine {
             .with_leaf_node_extensions(leaf_extensions(&certificate)?)?
             .use_ratchet_tree_extension(true)
             .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
-            .padding_size(256)
+            .padding_size(0)
             .max_past_epochs(0)
             .build();
         let group = MlsGroup::new_with_group_id(
@@ -905,6 +905,70 @@ impl MlsEngine {
             )
             .map_err(|e| anyhow!("MLS exporter failed: {e}"))?;
         Ok(BASE64.encode(exporter))
+    }
+
+    pub fn export_pending_topic_key(
+        &self,
+        account: &str,
+        conversation_jid: &str,
+    ) -> Result<String> {
+        let group = self.group(account, conversation_jid)?;
+        let pending = group
+            .pending_commit()
+            .ok_or_else(|| anyhow!("there is no pending commit"))?;
+        let exporter = pending
+            .export_secret(
+                self.identities.provider().crypto(),
+                "XMPP Mail Topic Key v1",
+                &[],
+                32,
+            )
+            .map_err(|e| anyhow!("MLS pending exporter failed: {e}"))?;
+        Ok(BASE64.encode(exporter.as_slice()))
+    }
+
+    pub fn store_proposal(
+        &mut self,
+        account: &str,
+        conversation_jid: &str,
+        proposal_b64: &str,
+    ) -> Result<()> {
+        let message = parse_message(proposal_b64)?;
+        let protocol_message = message.try_into_protocol_message()?;
+        let provider = self.identities.provider();
+        let group = group_mut(
+            &mut self.groups,
+            &self.conversations,
+            account,
+            conversation_jid,
+        )?;
+        let processed = group.process_message(provider, protocol_message)?;
+        match processed.into_content() {
+            ProcessedMessageContent::ProposalMessage(proposal) => {
+                group.store_pending_proposal(provider.storage(), *proposal)?;
+                Ok(())
+            }
+            ProcessedMessageContent::ExternalJoinProposalMessage(proposal) => {
+                group.store_pending_proposal(provider.storage(), *proposal)?;
+                Ok(())
+            }
+            _ => bail!("MLS element is not a proposal"),
+        }
+    }
+
+    pub fn mail_create_group_info(
+        &self,
+        account: &str,
+        conversation_jid: &str,
+    ) -> Result<String> {
+        let group = self.group(account, conversation_jid)?;
+        let signer = self.identities.signature_key(account)?;
+        let group_info = group.export_group_info(
+            self.identities.provider().crypto(),
+            &signer,
+            true,
+        )?;
+        Ok(BASE64.encode(group_info.to_bytes()?))
     }
 
     pub fn create_mail_certificate(
@@ -1323,7 +1387,7 @@ fn join_config(direct: bool) -> MlsGroupJoinConfig {
     MlsGroupJoinConfig::builder()
         .use_ratchet_tree_extension(true)
         .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
-        .padding_size(256)
+        .padding_size(0)
         .max_past_epochs(if direct { 5 } else { 0 })
         .build()
 }

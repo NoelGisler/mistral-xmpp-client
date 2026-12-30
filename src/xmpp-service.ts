@@ -43,8 +43,9 @@ import {
 import {
   buildCreateSpace,
   buildGapQuery,
-  buildPositionRequest,
-  buildReadPosition,
+  buildInfoKey,
+  buildOnlyFor,
+  buildReadReport,
   buildSpacesRequest,
   buildSpaceStateRequest,
   channelAddress,
@@ -53,16 +54,25 @@ import {
   normalizeChannelJid,
   parseCreatedSpace,
   parseGroupLogEntry,
+  parseInfoKey,
   parsePositions,
   parseSpaceList,
   parseSpaceState,
   type GroupLogEntry,
   type SpaceListEntry,
 } from "./protocols/groups.js";
+import {
+  buildGroupInfo,
+  generateGroupInfoKey,
+  openGroupInfo,
+  sealGroupInfo,
+} from "./protocols/groups-crypto.js";
 import { isTauri, native, type DeviceIdentity, type GroupData } from "./tauri.js";
 import { MailService, type MailSetupChallenge } from "./mail-service.js";
+import { BackupService } from "./backup-service.js";
 import { logError, logLine } from "./logger.js";
 import { encodeBase64, decodeBase64 as decodeBase64Bytes } from "./protocols/binary.js";
+import { padSpaces, trimSpaces } from "./protocols/padding.js";
 
 export type ConnectionStatus = "disconnected" | "connecting" | "linking" | "degraded" | "connected" | "identity-choice";
 
@@ -72,7 +82,6 @@ export interface ConnectOptions {
   service?: string;
   resource?: string;
   caCertificatePem?: string;
-  recoveryCode?: string;
   mailService?: string;
 }
 
@@ -157,25 +166,32 @@ export class XmppService {
   private linkIdentityKey: string | null = null;
   private linkCertificate: string | null = null;
   private linkRequests = new Map<string, DeviceLinkRequest>();
-  private pendingMailOptions: { recoveryCode?: string; mailService?: string } = {};
+  private pendingMailOptions: { mailService?: string } = {};
   private connectionStage = "Setup";
   private mlsDegraded = false;
   private ownPlaintext = new Map<string, ChatMessage>();
+  private readonly ownControlIds = new Set<string>();
+  private readonly pendingSpaceInfoKeys = new Map<string, { key: Uint8Array; expires: number }>();
   private sequences = new GroupSequenceTracker();
   private knownSpaces = new Map<string, SpaceListEntry>();
+  private readonly spaceInfoKeys = new Map<string, Uint8Array>();
+  private readonly groupMessageAuthors = new Map<string, Set<string>>();
   private spaceListLoaded = false;
   private pendingRemoteCommits = new Set<string>();
   private commitChains = new Map<string, Promise<void>>();
   private gapRequests = new Map<string, number>();
   private publishedKeyPackages = new Set<string>();
   private positions = new Map<string, number>();
-  private lastPositionSent = 0;
+  private readonly ownReadPositions = new Map<string, number>();
+  private readonly lastPositionSent = new Map<string, number>();
   private activeGroup: string | null = null;
   private stanzaQueue: Promise<void> = Promise.resolve();
   private mail: MailService;
+  readonly backup: BackupService;
 
   constructor() {
     this.mail = this.makeMailService();
+    this.backup = this.makeBackupService();
   }
 
   onStatus(listener: StatusListener): () => void {
@@ -228,14 +244,19 @@ export class XmppService {
     return this.mail.service;
   }
 
-  async prepareMailSetup(recoveryCode?: string): Promise<MailSetupChallenge> {
+  async prepareMailSetup(): Promise<MailSetupChallenge> {
     this.requireConnection();
-    return this.mail.prepareSetup(recoveryCode);
+    return this.mail.prepareSetup();
   }
 
-  async completeMailSetup(challenge: MailSetupChallenge, recoveryCode?: string): Promise<void> {
+  async completeMailSetup(challenge: MailSetupChallenge, lost = false): Promise<void> {
     this.requireConnection();
-    await this.mail.completeSetup(challenge, recoveryCode);
+    await this.mail.completeSetup(challenge, lost);
+  }
+
+  async fetchMailPositions(topic: string, side?: string): Promise<void> {
+    this.requireConnection();
+    await this.mail.fetchPositions(topic, side);
   }
 
   async markMailRead(topic: string, entryId: string, side?: string): Promise<void> {
@@ -318,10 +339,7 @@ export class XmppService {
       await xmpp.start();
       this.ownJid = xmpp.jid?.toString?.() || this.ownJid || account;
       this.account = bareJid(this.ownJid || account);
-      this.pendingMailOptions = {
-        recoveryCode: options.recoveryCode,
-        mailService: options.mailService,
-      };
+      this.pendingMailOptions = { mailService: options.mailService };
       this.connectionStage = "MLS-Gerät initialisieren";
       logLine(`Connect: ${this.connectionStage}`);
       return this.completeMlsLogin(xmpp);
@@ -344,6 +362,7 @@ export class XmppService {
 
   async disconnect(): Promise<void> {
     const xmpp = this.xmpp;
+    await this.backup.clearCodes().catch(() => undefined);
     this.xmpp = null;
     this.ownJid = "";
     this.account = "";
@@ -352,7 +371,14 @@ export class XmppService {
     this.pendingMailOptions = {};
     this.activeGroup = null;
     this.ownPlaintext.clear();
+    this.ownControlIds.clear();
+    this.pendingSpaceInfoKeys.clear();
     this.knownSpaces.clear();
+    this.spaceInfoKeys.clear();
+    this.groupMessageAuthors.clear();
+    this.positions.clear();
+    this.ownReadPositions.clear();
+    this.lastPositionSent.clear();
     this.spaceListLoaded = false;
     this.mail = this.makeMailService();
     this.pendingRemoteCommits.clear();
@@ -370,12 +396,31 @@ export class XmppService {
   }
 
   async markDisplayed(jid: string, seq: number): Promise<void> {
-    if (this.mlsDegraded) return;
+    if (this.mlsDegraded || !Number.isSafeInteger(seq) || seq < 1) return;
     const xmpp = this.requireConnection();
     const route = await this.makeGroupRoute(jid);
-    const delivered = this.sequences.position(route.logJid!);
-    if (delivered < seq || seq < 1) return;
-    await this.sendPosition(xmpp, route, delivered, seq);
+    if (!route.channelJid) return;
+    const previous = this.ownReadPositions.get(route.channelJid) ?? 0;
+    if (seq <= previous) return;
+    const state = await native.mlsGroupState(this.account, route.conversationJid).catch(() => null);
+    if (!state || this.pendingRemoteCommits.has(route.key) ||
+        await native.mlsHasPendingProposals(this.account, route.conversationJid).catch(() => true)) {
+      return;
+    }
+    const authors = new Set(this.groupMessageAuthors.get(route.channelJid) ?? []);
+    authors.delete(this.account);
+    if (authors.size === 0) return;
+    const lastSent = this.lastPositionSent.get(route.channelJid) ?? 0;
+    if (Date.now() - lastSent < 60_000) return;
+    const sent = await this.sendControlEnvelope(xmpp, route, [buildReadReport(seq)], {
+      ensure: false,
+      notUrgent: true,
+      additionalChildren: [buildOnlyFor([...authors])],
+    });
+    if (!sent) return;
+    this.ownReadPositions.set(route.channelJid, seq);
+    this.lastPositionSent.set(route.channelJid, Date.now());
+    this.groupMessageAuthors.delete(route.channelJid);
   }
 
   async sendMessage(input: SendMessageInput): Promise<ChatMessage> {
@@ -404,7 +449,8 @@ export class XmppService {
       timestamp,
       kind,
     });
-    const ciphertext = await native.mlsEncrypt(this.account, route.conversationJid, envelope, id);
+    const paddedEnvelope = new TextDecoder().decode(padSpaces(new TextEncoder().encode(envelope)));
+    const ciphertext = await native.mlsEncrypt(this.account, route.conversationJid, paddedEnvelope, id);
     const stanza = buildEncryptedMessage({
       id,
       to,
@@ -430,17 +476,65 @@ export class XmppService {
     channelName?: string;
   }): Promise<SpaceListEntry> {
     const xmpp = this.requireConnection();
-    const response = await this.iqRequest(xmpp, "set", buildCreateSpace(input));
+    const name = input.name.trim();
+    if (!name) throw new Error("Ein Space-Name ist erforderlich.");
+    const key = generateGroupInfoKey();
+    const type = input.channelName?.trim() ? "space" : "groupchat";
+    const channelId = input.channelName?.trim() ? randomChannelId() : undefined;
+    const details = await sealGroupInfo({
+      info: buildGroupInfo({ name }),
+      key,
+    });
+    const channelDetails = channelId && input.channelName?.trim()
+      ? await sealGroupInfo({
+        info: buildGroupInfo({ name: input.channelName.trim() }),
+        key,
+        channelId,
+      })
+      : undefined;
+    const response = await this.iqRequest(xmpp, "set", buildCreateSpace({
+      service: input.service,
+      members: input.members,
+      details,
+      type,
+      channels: channelId ? [{ id: channelId, details: channelDetails }] : [],
+    }));
     const created = parseCreatedSpace(response);
+    await this.storeSpaceInfoKey(created.jid, key);
+    const channels = await Promise.all(created.channels.map(async (channel) => {
+      const jid = channelAddress(created.jid, channel.id);
+      if (!channel.private) await this.storeSpaceInfoKey(jid, key);
+      const info = channel.details
+        ? await openGroupInfo({ sealed: channel.details, key, channelId: channel.id }).catch(() => undefined)
+        : undefined;
+      return {
+        ...channel,
+        name: info?.name,
+        topic: info?.topic,
+        category: info?.category,
+        position: info?.position ?? channel.position,
+      };
+    }));
     const entry: SpaceListEntry = {
       jid: created.jid,
       status: "member",
-      name: input.name.trim(),
+      type: created.type ?? type,
+      name,
+      details: created.details,
       version: created.version,
-      channels: created.channels,
+      channels,
     };
     this.knownSpaces.set(entry.jid, entry);
     this.emitSpaces();
+    for (const member of input.members.map(bareJid)) {
+      if (!member || member === this.account) continue;
+      try {
+        const route = await this.makeDirectRoute(member);
+        await this.sendControlEnvelope(xmpp, route, [buildInfoKey(created.jid, key)]);
+      } catch (error) {
+        this.emitError(`Info-Key für ${member} konnte nicht gesendet werden: ${errorMessage(error)}`);
+      }
+    }
     return entry;
   }
 
@@ -742,7 +836,7 @@ export class XmppService {
     if (await this.mail.handleStanza(stanza)) return;
     const spaceList = stanza.getChild("spaces", GROUPS_NAMESPACE);
     if (spaceList) {
-      this.updateSpaceList(stanza);
+      await this.updateSpaceList(stanza);
       return;
     }
     const supply = mlsChild(stanza, "supply");
@@ -755,6 +849,10 @@ export class XmppService {
     if (entry) {
       const route = await this.routeFor(stanza);
       if (!this.isGroupMember(route.conversationJid)) return;
+      if (entry.seq === 0) {
+        await this.processContent(xmpp, stanza, route, undefined, entry);
+        return;
+      }
       const acceptance = this.sequences.accept(route.logJid!, entry);
       if (acceptance.gap) await this.requestGap(xmpp, acceptance.gap);
       if (acceptance.duplicate) return;
@@ -877,6 +975,13 @@ export class XmppService {
     if (!id) throw new Error("Verschlüsselte Nachricht ohne Stanza-ID.");
     const from = stanza.attrs.from ?? "";
     const to = stanza.attrs.to ?? "";
+    if (this.ownControlIds.has(id)) {
+      const ownSender = route.kind === "group" ? entry?.actor === this.account : bareJid(from) === this.account;
+      if (ownSender) {
+        this.ownControlIds.delete(id);
+        return;
+      }
+    }
     const own = this.ownPlaintext.get(id);
     const ownCopy = own && (route.kind === "group"
       ? route.channelJid !== null && fullJid(from) === route.channelJid
@@ -894,16 +999,8 @@ export class XmppService {
         actor: entry?.actor,
         channelJid: route.channelJid ?? undefined,
       });
-      if (route.kind === "group" && seq) {
-        await this.sendPosition(
-          this.requireConnection(),
-          route,
-          this.sequences.position(route.logJid!),
-        ).catch((error: unknown) => this.emitError(errorMessage(error)));
-      }
       return;
     }
-    let decrypted = false;
     try {
       const result = await native.mlsProcessApplication(
         this.account,
@@ -914,7 +1011,9 @@ export class XmppService {
       if (result.kind !== "application" || !result.plaintext) {
         throw new Error("MLS lieferte keine Anwendungsnachricht.");
       }
-      const envelope = parseEnvelope(decodeBase64(result.plaintext), route.kind);
+      const plaintext = trimSpaces(decodeBase64Bytes(result.plaintext));
+      const envelope = parseEnvelope(new TextDecoder().decode(plaintext), route.kind);
+      const additionalChildren = envelope.additionalChildren ?? [];
       if (route.kind === "group") {
         if (!route.channelJid || !entry?.actor ||
             envelope.from !== result.sender_account || envelope.from !== entry.actor ||
@@ -925,6 +1024,38 @@ export class XmppService {
       } else if (envelope.from !== result.sender_account ||
           envelope.from !== bareJid(from) || envelope.to !== bareJid(to)) {
         throw new Error("Envelope-Adressen passen nicht zum authentifizierten Absender oder zur Stanza.");
+      }
+      const read = additionalChildren.find((child) =>
+        child.getName() === "read" && child.getNS() === GROUPS_NAMESPACE,
+      );
+      const onlyFor = stanza.getChild("only-for", GROUPS_NAMESPACE);
+      if (read || onlyFor) {
+        if (!read || !onlyFor || route.kind !== "group" || !route.channelJid ||
+            !entry || entry.after === undefined || seq !== undefined ||
+            !stanza.getChild("not-urgent", MLS_NAMESPACE)) {
+          return;
+        }
+        const readSeq = Number(read.attrs.seq);
+        if (!Number.isSafeInteger(readSeq) || readSeq < 1) return;
+        const key = `${route.channelJid}|${envelope.from}`;
+        this.positions.set(key, Math.max(this.positions.get(key) ?? 0, readSeq));
+        return;
+      }
+      for (const child of additionalChildren) {
+        if (child.getName() === "info-key" && child.getNS() === GROUPS_NAMESPACE) {
+          const infoKey = parseInfoKey(child);
+          await this.acceptSpaceInfoKey(infoKey.jid, infoKey.key);
+        } else if (child.getName() === "info-key-request" && child.getNS() === GROUPS_NAMESPACE) {
+          const jid = child.attrs.jid ?? "";
+          const key = await this.loadSpaceInfoKey(jid);
+          if (key) this.scheduleInfoKeyResponse(route, jid, key);
+        }
+      }
+      if (additionalChildren.length > 0 && !envelope.body.trim()) return;
+      if (route.kind === "group" && route.channelJid && envelope.body.trim()) {
+        const authors = this.groupMessageAuthors.get(route.channelJid) ?? new Set<string>();
+        authors.add(envelope.from);
+        this.groupMessageAuthors.set(route.channelJid, authors);
       }
       this.emitMessage({
         id,
@@ -939,9 +1070,8 @@ export class XmppService {
         actor: entry?.actor,
         channelJid: route.channelJid ?? undefined,
       });
-      decrypted = true;
     } catch (error) {
-      if (isDuplicateError(error)) return;
+      if (isDuplicateError(error) || stanza.getChild("only-for", GROUPS_NAMESPACE)) return;
       this.emitMessage({
         id,
         from,
@@ -956,13 +1086,6 @@ export class XmppService {
         decryptionError: true,
       });
       this.emitError(errorMessage(error));
-    }
-    if (decrypted && route.kind === "group" && seq) {
-      await this.sendPosition(
-        this.requireConnection(),
-        route,
-        this.sequences.position(route.logJid!),
-      ).catch((error: unknown) => this.emitError(errorMessage(error)));
     }
   }
 
@@ -1015,10 +1138,7 @@ export class XmppService {
     });
     this.connectionStage = "Mail initialisieren";
     logLine(`Connect: ${this.connectionStage}`);
-    await this.mail.initialize(
-      this.pendingMailOptions.recoveryCode,
-      this.pendingMailOptions.mailService,
-    ).catch((error: unknown) => {
+    await this.mail.initialize(this.pendingMailOptions.mailService).catch((error: unknown) => {
       this.emitError(`[${this.connectionStage}] ${errorMessage(error)}`);
     });
     this.connectionStage = "eingeschränkt verbunden";
@@ -1037,10 +1157,7 @@ export class XmppService {
     await this.requestSpaceList(xmpp);
     this.connectionStage = "Mail initialisieren";
     logLine(`Connect: ${this.connectionStage}`);
-    await this.mail.initialize(
-      this.pendingMailOptions.recoveryCode,
-      this.pendingMailOptions.mailService,
-    ).catch((error: unknown) => {
+    await this.mail.initialize(this.pendingMailOptions.mailService).catch((error: unknown) => {
       this.emitError(`[${this.connectionStage}] ${errorMessage(error)}`);
       return false;
     });
@@ -1327,36 +1444,37 @@ export class XmppService {
 
   private async requestSpaceList(xmpp: XmppClient): Promise<void> {
     const response = await this.iqRequest(xmpp, "get", buildSpacesRequest());
-    this.updateSpaceList(response);
+    await this.updateSpaceList(response);
     this.spaceListLoaded = true;
-    for (const space of this.knownSpaces.values()) {
+    for (const space of [...this.knownSpaces.values()]) {
       if (space.status !== "member") continue;
       const stateResponse = await this.iqRequest(xmpp, "get", buildSpaceStateRequest(), space.jid)
         .catch(() => undefined);
       if (stateResponse) {
         const state = parseSpaceState(stateResponse);
         if (state.channels.length > 0 || state.seq !== undefined) {
-          this.knownSpaces.set(space.jid, {
+          const updated = await this.hydrateSpaceEntry({
             ...space,
+            type: state.type ?? space.type,
+            details: state.details ?? space.details,
             version: state.version ?? space.version,
             channels: state.channels.length > 0 ? state.channels : space.channels,
           });
+          this.knownSpaces.set(space.jid, updated);
         }
-      }
-      const current = this.knownSpaces.get(space.jid) ?? space;
-      for (const channel of current.channels) {
-        const jid = channelAddress(current.jid, channel.id);
-        await this.iqRequest(xmpp, "get", buildPositionRequest(), jid).catch(() => undefined);
       }
     }
     this.emitSpaces();
   }
 
-  private updateSpaceList(stanza: Element): void {
+  private async updateSpaceList(stanza: Element): Promise<void> {
     for (const entry of parseSpaceList(stanza)) {
       const jid = bareJid(entry.jid);
-      if (entry.status === "none") this.knownSpaces.delete(jid);
-      else this.knownSpaces.set(jid, { ...entry, jid });
+      if (entry.status === "none") {
+        this.knownSpaces.delete(jid);
+      } else {
+        this.knownSpaces.set(jid, await this.hydrateSpaceEntry({ ...entry, jid }));
+      }
     }
     this.emitSpaces();
   }
@@ -1381,17 +1499,180 @@ export class XmppService {
     });
   }
 
-  private async sendPosition(xmpp: XmppClient, route: Route, delivered: number, displayed?: number): Promise<void> {
-    if (!route.channelJid) throw new Error("Read Position benötigt einen Channel.");
-    const now = Date.now();
-    if (now - this.lastPositionSent < 3000 && displayed === undefined) return;
-    this.lastPositionSent = now;
-    const showDisplayed = displayed ?? (this.activeGroup === route.channelJid ? delivered : undefined);
-    await xmpp.send(xml("message", {
-      type: "groupchat",
-      id: randomId(),
-      to: route.channelJid,
-    }, buildReadPosition(delivered, showDisplayed), xml("no-store", { xmlns: HINTS_NAMESPACE })));
+  private async sendControlEnvelope(
+    xmpp: XmppClient,
+    route: Route,
+    children: Element[],
+    options: {
+      ensure?: boolean;
+      notUrgent?: boolean;
+      noStore?: boolean;
+      singleDevice?: string;
+      additionalChildren?: Element[];
+    } = {},
+  ): Promise<boolean> {
+    const ensure = options.ensure ?? true;
+    if (ensure) {
+      await this.ensureConversation(xmpp, route);
+      if (this.pendingRemoteCommits.has(route.key)) {
+        throw new Error("Ein fremder Commit wartet auf <committed/>.");
+      }
+      await this.commitAndConfirm(xmpp, route);
+    } else {
+      const state = await native.mlsGroupState(this.account, route.conversationJid).catch(() => null);
+      if (!state || this.pendingRemoteCommits.has(route.key) ||
+          await native.mlsHasPendingProposals(this.account, route.conversationJid).catch(() => true)) {
+        return false;
+      }
+    }
+    const to = route.kind === "group" ? route.channelJid! : route.directPeer!;
+    const id = randomId();
+    const envelope = buildEnvelope({
+      from: this.account,
+      to,
+      body: "",
+      timestamp: new Date().toISOString(),
+      kind: route.kind,
+      additionalChildren: children,
+    });
+    const padded = new TextDecoder().decode(padSpaces(new TextEncoder().encode(envelope)));
+    const ciphertext = await native.mlsEncrypt(this.account, route.conversationJid, padded, id);
+    this.ownControlIds.add(id);
+    try {
+      await xmpp.send(buildEncryptedMessage({
+        id,
+        to,
+        type: route.kind === "group" ? "groupchat" : "chat",
+        ciphertext,
+        singleDevice: options.singleDevice,
+        notUrgent: options.notUrgent,
+        noStore: options.noStore,
+        additionalChildren: options.additionalChildren,
+      }));
+    } catch (error) {
+      this.ownControlIds.delete(id);
+      throw error;
+    }
+    return true;
+  }
+
+  private scheduleInfoKeyResponse(route: Route, jid: string, key: Uint8Array): void {
+    const delay = 10_000 + Math.floor(Math.random() * 50_001);
+    setTimeout(() => {
+      void Promise.resolve().then(async () => {
+        const xmpp = this.requireConnection();
+        await this.sendControlEnvelope(xmpp, route, [buildInfoKey(jid, key)], {
+          ensure: false,
+          notUrgent: true,
+        });
+      }).catch((error: unknown) => this.emitError(errorMessage(error)));
+    }, delay);
+  }
+
+  private async storeSpaceInfoKey(jid: string, key: Uint8Array): Promise<void> {
+    const normalized = jid.includes("/") ? normalizeChannelJid(jid) : bareJid(jid);
+    this.spaceInfoKeys.set(normalized, key);
+    this.pendingSpaceInfoKeys.delete(normalized);
+    await native.appDataSave(this.account, `group-info-key:${normalized}`, encodeBase64(key))
+      .catch((error: unknown) => this.emitError(errorMessage(error)));
+  }
+
+  private async loadSpaceInfoKey(jid: string): Promise<Uint8Array | undefined> {
+    const normalized = jid.includes("/") ? normalizeChannelJid(jid) : bareJid(jid);
+    const cached = this.spaceInfoKeys.get(normalized);
+    if (cached) return cached;
+    const stored = await native.appDataLoad(this.account, `group-info-key:${normalized}`).catch(() => null);
+    if (stored) {
+      try {
+        const key = decodeBase64Bytes(stored);
+        if (key.length === 32) {
+          this.spaceInfoKeys.set(normalized, key);
+          return key;
+        }
+      } catch {
+      }
+    }
+    const pending = this.pendingSpaceInfoKeys.get(normalized);
+    if (pending && pending.expires > Date.now()) return pending.key;
+    this.pendingSpaceInfoKeys.delete(normalized);
+    return undefined;
+  }
+
+  private async persistPendingSpaceInfoKey(jid: string): Promise<void> {
+    const normalized = jid.includes("/") ? normalizeChannelJid(jid) : bareJid(jid);
+    const pending = this.pendingSpaceInfoKeys.get(normalized);
+    if (pending) await this.storeSpaceInfoKey(normalized, pending.key);
+  }
+
+  private async hydrateSpaceEntry(entry: SpaceListEntry): Promise<SpaceListEntry> {
+    const spaceKey = await this.loadSpaceInfoKey(entry.jid);
+    const spaceInfo = entry.details && spaceKey
+      ? await openGroupInfo({ sealed: entry.details, key: spaceKey }).catch(() => undefined)
+      : undefined;
+    if (spaceInfo) await this.persistPendingSpaceInfoKey(entry.jid);
+    const channels = await Promise.all(entry.channels.map(async (channel) => {
+      const jid = channelAddress(entry.jid, channel.id);
+      const key = channel.private ? await this.loadSpaceInfoKey(jid) : spaceKey;
+      const info = channel.details && key
+        ? await openGroupInfo({ sealed: channel.details, key, channelId: channel.id }).catch(() => undefined)
+        : undefined;
+      if (info) await this.persistPendingSpaceInfoKey(jid);
+      return {
+        ...channel,
+        name: info?.name ?? channel.name,
+        topic: info?.topic ?? channel.topic,
+        category: info?.category ?? channel.category,
+        position: info?.position ?? channel.position,
+      };
+    }));
+    return { ...entry, name: spaceInfo?.name ?? entry.name, channels };
+  }
+
+  private async acceptSpaceInfoKey(jid: string, key: Uint8Array): Promise<boolean> {
+    const normalized = jid.includes("/") ? normalizeChannelJid(jid) : bareJid(jid);
+    for (const entry of this.knownSpaces.values()) {
+      const isSpace = bareJid(entry.jid) === normalized;
+      const channel = entry.channels.find((candidate) =>
+        channelAddress(entry.jid, candidate.id) === normalized,
+      );
+      if (!isSpace && !channel) continue;
+      const details = isSpace ? entry.details : channel?.details;
+      if (!details) return false;
+      const info = await openGroupInfo({
+        sealed: details,
+        key,
+        channelId: isSpace ? undefined : channel?.id,
+      }).catch(() => undefined);
+      if (!info) return false;
+      await this.storeSpaceInfoKey(normalized, key);
+      this.knownSpaces.set(entry.jid, await this.hydrateSpaceEntry(entry));
+      this.emitSpaces();
+      return true;
+    }
+    this.pendingSpaceInfoKeys.set(normalized, { key, expires: Date.now() + 7 * 86_400_000 });
+    return true;
+  }
+
+  private makeBackupService(): BackupService {
+    return new BackupService({
+      account: () => this.account,
+      iq: (type, child) => {
+        const xmpp = this.requireConnection();
+        return this.iqRequest(xmpp, type, child);
+      },
+      upload: async (url, data) => {
+        const response = await fetch(url, {
+          method: "PUT",
+          body: Uint8Array.from(data).buffer as ArrayBuffer,
+        });
+        if (!response.ok) throw new Error(`Backup-Upload fehlgeschlagen (${response.status}).`);
+      },
+      download: async (url) => {
+        const response = await fetch(url);
+        if (!response.ok) throw new Error(`Backup-Download fehlgeschlagen (${response.status}).`);
+        return new Uint8Array(await response.arrayBuffer());
+      },
+    });
   }
 
   private makeMailService(): MailService {
@@ -1404,32 +1685,45 @@ export class XmppService {
       },
       emitMessage: (message) => this.emitMessage(message),
       emitError: (message) => this.emitError(message),
-      mlsExportTopicKey: (conversationJid) =>
-        native.mlsExportTopicKey(this.account, conversationJid),
-      mlsEnsureGroup: async (conversationJid, _memberJids) => {
-        const existing = await native.mlsGroupState(this.account, conversationJid).catch(() => null);
-        if (existing) return { groupId: existing.group_id, epoch: existing.epoch };
-        const groupId = encodeBase64(crypto.getRandomValues(new Uint8Array(16)));
-        const created = await native.mlsCreateMailGroup(this.account, conversationJid, groupId);
+      mlsGroupState: async (conversationJid) => {
+        const state = await native.mlsGroupState(this.account, conversationJid).catch(() => null);
+        if (!state) return null;
+        return { groupId: state.group_id, epoch: state.epoch, groupInfo: state.group_info };
+      },
+      mlsCreateFromParameters: async (conversationJid, groupIdB64, extensionsB64) => {
+        const created = await native.mlsCreateGroup(
+          this.account,
+          conversationJid,
+          groupIdB64,
+          extensionsB64,
+          null,
+        );
         return { groupId: created.group_id, epoch: created.epoch };
       },
-      mlsPrepareCommit: async (conversationJid) => {
-        const hasPending = await native.mlsHasPendingProposals(this.account, conversationJid).catch(() => false);
-        if (!hasPending) return null;
-        const commit = await native.mlsCommitPending(this.account, conversationJid);
-        const commitEl = buildCommit({
-          epoch: commit.epoch - 1,
-          handshake: commit.commit,
-          welcome: commit.welcome,
-          groupInfo: commit.group_info,
-        });
-        const state = await native.mlsGroupState(this.account, conversationJid).catch(() => null);
+      mlsStoreProposal: (conversationJid, proposalB64) =>
+        native.mlsStoreProposal(this.account, conversationJid, proposalB64),
+      mlsCommitPending: async (conversationJid) => {
+        const data = await native.mlsCommitPending(this.account, conversationJid);
         return {
-          commit: commitEl,
-          groupId: state?.group_id ?? "",
-          epoch: commit.epoch,
+          commit: data.commit,
+          welcome: data.welcome,
+          groupInfo: data.group_info,
+          epoch: data.epoch,
         };
       },
+      mlsExportTopicKey: (conversationJid) =>
+        native.mlsExportTopicKey(this.account, conversationJid),
+      mlsExportPendingTopicKey: (conversationJid) =>
+        native.mlsExportPendingTopicKey(this.account, conversationJid),
+      mlsConfirmCommit: async (conversationJid, epoch) => {
+        await native.mlsConfirmCommit(this.account, conversationJid, epoch);
+      },
+      mlsAbortPendingCommit: (conversationJid) =>
+        native.mlsAbortPendingCommit(this.account, conversationJid),
+      mlsHasPendingProposals: (conversationJid) =>
+        native.mlsHasPendingProposals(this.account, conversationJid),
+      mlsMailCreateGroupInfo: (conversationJid) =>
+        native.mlsMailCreateGroupInfo(this.account, conversationJid),
       createMailCertificate: async (mailSignatureKey, notBefore) => {
         const encoded = await native.mlsCreateMailCertificate(
           this.account,
@@ -1441,11 +1735,7 @@ export class XmppService {
       deviceId: async () => {
         const identity = await native.mlsIdentity(this.account);
         if (!identity) throw new Error("MLS-Identität fehlt.");
-        const bytes = new Uint8Array(identity.device_id.length / 2);
-        for (let i = 0; i < bytes.length; i += 1) {
-          bytes[i] = parseInt(identity.device_id.slice(i * 2, i * 2 + 2), 16);
-        }
-        return bytes;
+        return identity.device_id;
       },
     });
   }
@@ -1582,17 +1872,27 @@ async function directDsJid(account: string, peer: string): Promise<string> {
   return accountFirst ? bareJid(account) : bareJid(peer);
 }
 
-function decodeBase64(value: string): string {
-  const bytes = Uint8Array.from(atob(value), (character) => character.charCodeAt(0));
-  return new TextDecoder().decode(bytes);
-}
-
 function isDuplicateError(error: unknown): boolean {
   return errorMessage(error).toLowerCase().includes("duplicate stanza");
 }
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function randomChannelId(): string {
+  if (!globalThis.crypto?.getRandomValues) throw new Error("Sichere Zufallsquelle für Channel-IDs fehlt.");
+  const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
+  const limit = Math.floor(256 / alphabet.length) * alphabet.length;
+  let result = "";
+  while (result.length < 16) {
+    for (const byte of globalThis.crypto.getRandomValues(new Uint8Array(32))) {
+      if (byte >= limit) continue;
+      result += alphabet[byte % alphabet.length];
+      if (result.length === 16) break;
+    }
+  }
+  return result;
 }
 
 function randomId(): string {

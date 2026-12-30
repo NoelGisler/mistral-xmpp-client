@@ -79,7 +79,7 @@ test("MLS-Envelopes bleiben Chat und Space-Nachrichten, niemals Mail", () => {
     body: "Falsch",
     timestamp,
     kind: "mail",
-  }), /OpenPGP/);
+  }), /eigene Letter/);
 });
 
 test("Äußere MLS-Stanzas enthalten keinen Plaintext und Groups benötigen volle Channel-JIDs", () => {
@@ -126,9 +126,9 @@ test("MLS-Geräteliste und Erstregistrierung gehen dem KeyPackage-Publish voran"
   };
   assert.equal(buildDevicesRequest().attrs.device, undefined);
   assert.equal(buildDevicesRequest(deviceId).attrs.device, deviceId);
-  const register = buildRegister(identity, "Phone");
+  const register = buildRegister(identity);
   assert.equal(register.attrs.device, deviceId);
-  assert.equal(register.attrs.name, "Phone");
+  assert.equal(register.attrs.name, undefined);
   assert.equal(register.attrs["identity-key"], identity.identity_public_key);
   assert.equal(register.getChild("certificate", "urn:xmpp:mls:0").getText(), identity.certificate);
 
